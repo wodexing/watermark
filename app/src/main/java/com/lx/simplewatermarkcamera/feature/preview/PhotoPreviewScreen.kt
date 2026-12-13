@@ -1,7 +1,7 @@
 package com.lx.simplewatermarkcamera.feature.preview
 
-import android.content.Intent
 import android.content.ClipData
+import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,10 +50,18 @@ fun PhotoPreviewScreen(
     var showTitleEdit by remember { mutableStateOf(false) }
     var titleSaved by remember { mutableStateOf(false) }
 
+    val subtitle = buildString {
+        if (result.watermarkedPathLabel.isNotBlank()) append("水印图：${result.watermarkedPathLabel}")
+        result.originalPathLabel?.takeIf { it.isNotBlank() }?.let {
+            if (isNotEmpty()) append("\n")
+            append("原图：$it")
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("预览（已保存至 APP 内）") },
+                title = { Text("照片预览") },
                 navigationIcon = {
                     IconButton(onClick = onRetake) {
                         Icon(Icons.Default.Close, contentDescription = "重拍")
@@ -67,7 +75,6 @@ fun PhotoPreviewScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    // 重拍
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IconButton(onClick = onRetake) {
                             Icon(Icons.Default.Close, contentDescription = "重拍")
@@ -75,7 +82,6 @@ fun PhotoPreviewScreen(
                         Text("重拍", style = MaterialTheme.typography.labelSmall)
                     }
 
-                    // 修改标题（下次拍照生效）
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IconButton(onClick = {
                             showTitleEdit = !showTitleEdit
@@ -86,7 +92,6 @@ fun PhotoPreviewScreen(
                         Text("改标题", style = MaterialTheme.typography.labelSmall)
                     }
 
-                    // 分享
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IconButton(onClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -102,7 +107,6 @@ fun PhotoPreviewScreen(
                         Text("分享", style = MaterialTheme.typography.labelSmall)
                     }
 
-                    // 打开相册
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         IconButton(onClick = {
                             val viewIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -122,6 +126,13 @@ fun PhotoPreviewScreen(
         Column(
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentAlignment = Alignment.Center,

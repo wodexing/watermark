@@ -27,6 +27,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.exifinterface.media.ExifInterface
 import com.lx.simplewatermarkcamera.data.PhotoEditMetadataStore
+import com.lx.simplewatermarkcamera.data.editedTarget
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import java.time.LocalDateTime
@@ -273,18 +274,15 @@ class PhotoEditorActivity : androidx.activity.ComponentActivity() {
             }.show()
     }
 
-    private fun findOriginal(uri: Uri): Uri? {
-        val privateStore = com.lx.simplewatermarkcamera.data.PrivatePhotoStore(this)
-        if (privateStore.fileFor(uri) != null) return privateStore.originalFor(uri)
-        val name = contentResolver.query(uri, arrayOf(MediaStore.Images.Media.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: return null
-        if (!name.endsWith("_WM.jpg")) return null
-        val originalName = name.removeSuffix("_WM.jpg") + "_ORIGINAL.jpg"
-        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        return contentResolver.query(collection, arrayOf(MediaStore.Images.Media._ID),
-            "${MediaStore.Images.Media.DISPLAY_NAME}=?", arrayOf(originalName), null)?.use {
-            if (it.moveToFirst()) Uri.withAppendedPath(collection, it.getLong(0).toString()) else null
+    private fun findOriginal(uri: Uri, preloadedConfig: com.lx.simplewatermarkcamera.domain.WatermarkConfig? = null): Uri? {
+        PhotoEditMetadataStore(this).read(uri)?.originalUri?.let(Uri::parse)?.let { candidate ->
+            val ok = runCatching { contentResolver.openInputStream(candidate)?.use { true } ?: false }.getOrDefault(false)
+            if (ok) return candidate
         }
+        val config = preloadedConfig ?: kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+            com.lx.simplewatermarkcamera.data.SettingsRepository(this@PhotoEditorActivity).currentConfig()
+        }
+        return com.lx.simplewatermarkcamera.data.PhotoStorageRepository(this).findOriginal(uri, config)
     }
 
     private fun decodePhoto(uri: Uri, maxEdge: Int): Bitmap? {
@@ -547,12 +545,18 @@ class PhotoEditorActivity : androidx.activity.ComponentActivity() {
         if (view is android.view.ViewGroup) for (i in 0 until view.childCount) setEditingEnabled(view.getChildAt(i), enabled)
     }
 
-    private fun saveEditedPhoto(source: Uri, index: Int) {
-        val output = decodePhoto(findOriginal(source) ?: source, 4096) ?: error("无法读取图片")
+    private fun saveEditedPhoto(
+        source: Uri,
+        index: Int,
+        config: com.lx.simplewatermarkcamera.domain.WatermarkConfig,
+    ) {
+        val output = decodePhoto(findOriginal(source, config) ?: source, 4096) ?: error("无法读取图片")
         try {
             drawDecorations(Canvas(output), output.width, output.height)
-            com.lx.simplewatermarkcamera.data.PrivatePhotoStore(this).save(
-                "EDIT_${System.currentTimeMillis()}_${index}.jpg", "Edited"
+            val target = config.editedTarget()
+            com.lx.simplewatermarkcamera.data.PhotoStorageRepository(this).saveStream(
+                fileName = "EDIT_${System.currentTimeMillis()}_${index}.jpg",
+                target = target,
             ) { check(output.compress(Bitmap.CompressFormat.JPEG, 95, it)) { "无法写入图片" } }
         } finally { output.recycle() }
     }
@@ -566,10 +570,13 @@ class PhotoEditorActivity : androidx.activity.ComponentActivity() {
         val sources = batchUris.ifEmpty { listOf(sourceUri) }
         saving = true; setEditingEnabled(editRoot, false)
         Thread {
+            val config = kotlinx.coroutines.runBlocking {
+                com.lx.simplewatermarkcamera.data.SettingsRepository(this@PhotoEditorActivity).currentConfig()
+            }
             val failed = mutableListOf<Uri>()
             sources.forEachIndexed { index, source ->
                 runOnUiThread { saveButton.text = "${index + 1}/${sources.size}" }
-                runCatching { saveEditedPhoto(source, index) }.onFailure { failed.add(source) }
+                runCatching { saveEditedPhoto(source, index, config) }.onFailure { failed.add(source) }
             }
             runOnUiThread {
                 saving = false; setEditingEnabled(editRoot, true); saveButton.text = "保存"

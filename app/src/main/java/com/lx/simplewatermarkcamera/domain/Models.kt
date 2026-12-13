@@ -32,6 +32,12 @@ enum class FontSizeLevel(val scale: Float, val label: String) {
     Large(1.5f, "大 (1.5x)")
 }
 
+enum class StorageMode(val label: String) {
+    AppPrivate("私有目录"),
+    PublicGallery("系统相册"),
+    CustomFolder("自定义目录"),
+}
+
 data class WatermarkConfig(
     val title: String = "",
     val showLogo: Boolean = false,
@@ -50,8 +56,16 @@ data class WatermarkConfig(
     val writeGpsExif: Boolean = false,
     val preferFastCapture: Boolean = true,
     val logoPath: String? = null,
+    val watermarkedStorageMode: StorageMode = StorageMode.AppPrivate,
+    val watermarkedCustomTreeUri: String? = null,
+    val watermarkedPublicRelativePath: String = DEFAULT_WATERMARKED_PUBLIC_PATH,
+    val originalStorageMode: StorageMode = StorageMode.AppPrivate,
+    val originalCustomTreeUri: String? = null,
+    val originalPublicRelativePath: String = DEFAULT_ORIGINAL_PUBLIC_PATH,
 ) {
     companion object {
+        const val DEFAULT_WATERMARKED_PUBLIC_PATH = "Pictures/简易水印相机/Watermarked"
+        const val DEFAULT_ORIGINAL_PUBLIC_PATH = "Pictures/简易水印相机/Original"
         val Default = WatermarkConfig()
     }
 

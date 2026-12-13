@@ -4,17 +4,15 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.view.CameraController
-import androidx.camera.core.FocusMeteringAction
 import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,8 +33,6 @@ import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,12 +45,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -64,24 +60,31 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import kotlinx.coroutines.delay
+import coil.compose.AsyncImage
 import com.lx.simplewatermarkcamera.data.HeadingRepository
 import com.lx.simplewatermarkcamera.domain.HeadingSnapshot
-import com.lx.simplewatermarkcamera.domain.CaptureMetadata
 import com.lx.simplewatermarkcamera.domain.WatermarkConfig
 import com.lx.simplewatermarkcamera.domain.WatermarkContent
+import com.lx.simplewatermarkcamera.domain.WatermarkFormatter
+import com.lx.simplewatermarkcamera.domain.WatermarkLine
+import kotlinx.coroutines.delay
 import java.io.File
-import coil.compose.AsyncImage
-import androidx.compose.ui.layout.ContentScale
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+private val PREVIEW_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val PREVIEW_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+private val PREVIEW_WEEK_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE", Locale.CHINA)
 
 @Composable
 fun CameraScreen(
     uiState: CameraUiState,
     onOpenSettings: () -> Unit,
-    onCaptured: (File, CaptureMetadata) -> Unit,
-    onPrepareCapture: suspend () -> CaptureMetadata,
+    onCaptured: (File, Instant) -> Unit,
     onWarmUpCapture: () -> Unit,
     onCreateTempFile: () -> File,
     onCapturing: (Boolean) -> Unit,
@@ -93,7 +96,6 @@ fun CameraScreen(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -120,6 +122,10 @@ fun CameraScreen(
     }
 
     val headingRepository = remember { HeadingRepository(context) }
+    val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    DisposableEffect(cameraExecutor) {
+        onDispose { cameraExecutor.shutdown() }
+    }
     DisposableEffect(lifecycleOwner, headingRepository) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -129,8 +135,7 @@ fun CameraScreen(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        // 不需要手动判断 isAtLeast(STARTED)：LifecycleEventObserver 注册时会自动补发
-        // ON_CREATE/ON_START 等事件（catch-up delivery），避免双重 start 导致传感器重复注册
+        // LifecycleEventObserver 注册时会自动补发 catch-up 事件，无需手动判断 isAtLeast(STARTED)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             headingRepository.stop()
@@ -142,23 +147,37 @@ fun CameraScreen(
     }
     LaunchedEffect(hasCameraPermission, uiState.config.needsLocation) {
         if (hasCameraPermission && uiState.config.needsLocation && !hasLocationPermission) {
-            requestLocationPermissions.launch(arrayOf(
-                Manifest.permission.ACCESS_COARSE_LOCATION,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-            ))
+            requestLocationPermissions.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                )
+            )
         }
     }
-    LaunchedEffect(hasCameraPermission, hasLocationPermission, uiState.config) {
-        if (hasCameraPermission) onWarmUpCapture()
+    LaunchedEffect(
+        hasCameraPermission,
+        hasLocationPermission,
+        uiState.config.needsLocation,
+        uiState.config.showAddress,
+        uiState.config.showWeather,
+    ) {
+        if (!hasCameraPermission) return@LaunchedEffect
+        while (true) {
+            onWarmUpCapture()
+            delay(60_000)
+        }
     }
 
-    var previewView by remember { mutableStateOf<PreviewView?>(null) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     val cameraController = remember {
         LifecycleCameraController(context).apply {
             setEnabledUseCases(CameraController.IMAGE_CAPTURE)
-            imageCaptureMode = if (uiState.config.preferFastCapture)
-                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            imageCaptureMode = if (uiState.config.preferFastCapture) {
+                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+            } else {
+                ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            }
             imageCaptureFlashMode = uiState.flashMode
         }
     }
@@ -166,8 +185,11 @@ fun CameraScreen(
         cameraController.imageCaptureFlashMode = uiState.flashMode
     }
     LaunchedEffect(uiState.config.preferFastCapture) {
-        cameraController.imageCaptureMode = if (uiState.config.preferFastCapture)
-            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        cameraController.imageCaptureMode = if (uiState.config.preferFastCapture) {
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+        } else {
+            ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        }
     }
     LaunchedEffect(focusPoint) {
         if (focusPoint != null) {
@@ -183,59 +205,18 @@ fun CameraScreen(
     Scaffold { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             if (hasCameraPermission) {
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        ,
-                    factory = { ctx ->
-                        PreviewView(ctx).apply {
-                            scaleType = PreviewView.ScaleType.FIT_CENTER
-                            controller = cameraController
-                            previewView = this
-                            val zoom = android.view.ScaleGestureDetector(ctx,
-                                object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                                    override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
-                                        val state = cameraController.zoomState.value ?: return false
-                                        cameraController.setZoomRatio((state.zoomRatio * detector.scaleFactor)
-                                            .coerceIn(state.minZoomRatio, state.maxZoomRatio))
-                                        return true
-                                    }
-                                })
-                            val taps = android.view.GestureDetector(ctx,
-                                object : android.view.GestureDetector.SimpleOnGestureListener() {
-                                    override fun onDown(e: android.view.MotionEvent) = true
-                                    override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
-                                        val density = resources.displayMetrics.density
-                                        focusPoint = Offset(e.x / density - 36f, e.y / density - 36f)
-                                        focusOnTap(this@apply, cameraController, Offset(e.x, e.y))
-                                        return true
-                                    }
-                                    override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
-                                        cameraController.setLinearZoom(0f)
-                                        return true
-                                    }
-                                })
-                            setOnTouchListener { _, event ->
-                                zoom.onTouchEvent(event)
-                                if (!zoom.isInProgress && event.pointerCount == 1) taps.onTouchEvent(event)
-                                true
-                            }
-                        }
-                    },
+                CameraPreviewSurface(
+                    cameraController = cameraController,
+                    onFocusTap = { focusPoint = it },
                 )
                 focusPoint?.let { point ->
                     Box(
                         Modifier
                             .align(Alignment.TopStart)
                             .offset(x = point.x.dp, y = point.y.dp)
-                            .size(72.dp),
-                    ) {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .border(2.dp, Color.White, CircleShape),
-                        )
-                    }
+                            .size(72.dp)
+                            .border(2.dp, Color.White, CircleShape),
+                    )
                 }
             } else {
                 CameraPermissionPrompt { requestCameraPermission.launch(Manifest.permission.CAMERA) }
@@ -251,124 +232,207 @@ fun CameraScreen(
                     .padding(start = 16.dp, end = 16.dp, bottom = 144.dp),
             )
 
-            // 顶栏：标题 + 闪光灯 + 设置
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "简易水印相机",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
-                Row {
-                    IconButton(onClick = onCycleFlash) {
-                        Icon(
-                            imageVector = when (uiState.flashMode) {
-                                ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
-                                ImageCapture.FLASH_MODE_OFF -> Icons.Default.FlashOff
-                                else -> Icons.Default.FlashAuto
-                            },
-                            contentDescription = "闪光灯",
-                        )
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "设置")
-                    }
-                }
-            }
+            CameraTopBar(
+                flashMode = uiState.flashMode,
+                pendingSaveCount = uiState.pendingSaveCount,
+                onCycleFlash = onCycleFlash,
+                onOpenSettings = onOpenSettings,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
 
-            // 底部按钮区
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 80.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                val thumbnail = uiState.latestPreviewUri
-                if (thumbnail != null) {
-                    AsyncImage(model = thumbnail, contentDescription = "打开照片列表",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(54.dp).clickable(onClick = onOpenGallery))
-                } else {
-                    Button(onClick = onOpenGallery) { Text("照片") }
-                }
-                val needsLocation = uiState.config.needsLocation
-                if (needsLocation && !hasLocationPermission) {
-                    Button(onClick = {
-                        requestLocationPermissions.launch(
-                            arrayOf(
-                                Manifest.permission.ACCESS_COARSE_LOCATION,
-                                Manifest.permission.ACCESS_FINE_LOCATION,
-                            )
+            CameraBottomControls(
+                uiState = uiState,
+                hasCameraPermission = hasCameraPermission,
+                hasLocationPermission = hasLocationPermission,
+                onRequestLocation = {
+                    requestLocationPermissions.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                            Manifest.permission.ACCESS_FINE_LOCATION,
                         )
-                    }) { Text("开启定位") }
-                }
-                Button(
-                    enabled = hasCameraPermission && !uiState.isCapturing,
-                    onClick = {
-                        val outputFile = onCreateTempFile()
-                        onCapturing(true)
-                        scope.launch {
-                            try {
-                                val metadata = onPrepareCapture()
-                                if (uiState.config.showAddress && metadata.location == null) {
-                                    error("地点还未获取，请开启定位并稍后重试")
+                    )
+                },
+                onTakePhoto = {
+                    val outputFile = onCreateTempFile()
+                    val capturedAt = Instant.now()
+                    onCapturing(true)
+                    try {
+                        val options = ImageCapture.OutputFileOptions.Builder(outputFile).build()
+                        cameraController.takePicture(
+                            options,
+                            cameraExecutor,
+                            object : ImageCapture.OnImageSavedCallback {
+                                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                    onCaptured(outputFile, capturedAt)
                                 }
-                                if (uiState.config.showWeather && metadata.weather == null) {
-                                    error("天气还未获取，请检查网络并稍后重试")
+                                override fun onError(exception: ImageCaptureException) {
+                                    outputFile.delete()
+                                    onCaptureError("拍照失败：${exception.message ?: "相机错误"}")
                                 }
-                                val options = ImageCapture.OutputFileOptions.Builder(outputFile).build()
-                                cameraController.takePicture(
-                                    options,
-                                    ContextCompat.getMainExecutor(context),
-                                    object : ImageCapture.OnImageSavedCallback {
-                                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                            onCaptured(outputFile, metadata)
-                                        }
-                                        override fun onError(exception: ImageCaptureException) {
-                                            outputFile.delete()
-                                            onCaptureError("拍照失败：${exception.message ?: "相机错误"}")
-                                        }
-                                    },
-                                )
-                            } catch (error: CancellationException) {
-                                outputFile.delete()
-                                onCapturing(false)
-                                throw error
-                            } catch (error: Exception) {
-                                outputFile.delete()
-                                onCaptureError("拍照准备失败：${error.message ?: "请重试"}")
-                            }
+                            },
+                        )
+                    } catch (error: Exception) {
+                        outputFile.delete()
+                        onCaptureError("拍照失败：${error.message ?: "请重试"}")
+                    }
+                },
+                onOpenGallery = onOpenGallery,
+                onOpenQr = onOpenQr,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 80.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CameraPreviewSurface(
+    cameraController: LifecycleCameraController,
+    onFocusTap: (Offset) -> Unit,
+) {
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { ctx ->
+            PreviewView(ctx).apply {
+                scaleType = PreviewView.ScaleType.FIT_CENTER
+                controller = cameraController
+                val zoom = android.view.ScaleGestureDetector(
+                    ctx,
+                    object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                        override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
+                            val state = cameraController.zoomState.value ?: return false
+                            cameraController.setZoomRatio(
+                                (state.zoomRatio * detector.scaleFactor)
+                                    .coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                            )
+                            return true
                         }
                     },
-                ) {
-                    if (uiState.isCapturing) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.CameraAlt, contentDescription = null)
-                        Text("拍照", modifier = Modifier.padding(start = 8.dp))
-                    }
+                )
+                val taps = android.view.GestureDetector(
+                    ctx,
+                    object : android.view.GestureDetector.SimpleOnGestureListener() {
+                        override fun onDown(e: android.view.MotionEvent) = true
+                        override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                            val density = resources.displayMetrics.density
+                            onFocusTap(Offset(e.x / density - 36f, e.y / density - 36f))
+                            focusOnTap(this@apply, cameraController, Offset(e.x, e.y))
+                            return true
+                        }
+                        override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                            cameraController.setLinearZoom(0f)
+                            return true
+                        }
+                    },
+                )
+                setOnTouchListener { _, event ->
+                    zoom.onTouchEvent(event)
+                    if (!zoom.isInProgress && event.pointerCount == 1) taps.onTouchEvent(event)
+                    true
                 }
-                Button(onClick = onOpenQr) { Text("扫码") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun CameraTopBar(
+    flashMode: Int,
+    pendingSaveCount: Int,
+    onCycleFlash: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "简易水印相机",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+            if (pendingSaveCount > 0) {
+                Text(
+                    "后台处理中($pendingSaveCount)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFFC018),
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+        }
+        Row {
+            IconButton(onClick = onCycleFlash) {
+                Icon(
+                    imageVector = when (flashMode) {
+                        ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+                        ImageCapture.FLASH_MODE_OFF -> Icons.Default.FlashOff
+                        else -> Icons.Default.FlashAuto
+                    },
+                    contentDescription = "闪光灯",
+                )
+            }
+            IconButton(onClick = onOpenSettings) {
+                Icon(Icons.Default.Settings, contentDescription = "设置")
             }
         }
     }
 }
 
 @Composable
+private fun CameraBottomControls(
+    uiState: CameraUiState,
+    hasCameraPermission: Boolean,
+    hasLocationPermission: Boolean,
+    onRequestLocation: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onOpenGallery: () -> Unit,
+    onOpenQr: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        val thumbnail = uiState.latestPreviewUri
+        if (thumbnail != null) {
+            AsyncImage(
+                model = thumbnail,
+                contentDescription = "打开照片列表",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(54.dp).clickable(onClick = onOpenGallery),
+            )
+        } else {
+            Button(onClick = onOpenGallery) { Text("照片") }
+        }
+        if (uiState.config.needsLocation && !hasLocationPermission) {
+            Button(onClick = onRequestLocation) { Text("开启定位") }
+        }
+        Button(
+            enabled = hasCameraPermission && !uiState.isCapturing,
+            onClick = onTakePhoto,
+        ) {
+            if (uiState.isCapturing) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(Icons.Default.CameraAlt, contentDescription = null)
+                Text("拍照", modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+        Button(onClick = onOpenQr) { Text("扫码") }
+    }
+}
+
+@Composable
 private fun WatermarkPreviewCard(content: WatermarkContent, modifier: Modifier = Modifier) {
-    var now by remember { mutableStateOf(java.time.LocalDateTime.now()) }
+    var now by remember { mutableStateOf(LocalDateTime.now()) }
     LaunchedEffect(Unit) {
         while (true) {
-            now = java.time.LocalDateTime.now()
-            delay(30_000)
+            now = LocalDateTime.now()
+            delay(15_000)
         }
     }
     Box(modifier = modifier.fillMaxWidth()) {
@@ -383,26 +447,35 @@ private fun WatermarkPreviewCard(content: WatermarkContent, modifier: Modifier =
                         content.title,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
-                        style = MaterialTheme.typography.labelMedium
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(now.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
-                    color = Color.White, fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold)
+                Text(
+                    now.format(PREVIEW_TIME_FMT),
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                )
                 Text("│", color = Color(0xFFFFC018), style = MaterialTheme.typography.headlineLarge)
                 Column {
-                    Text(now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd")),
-                        color = Color.White, style = MaterialTheme.typography.bodySmall)
+                    Text(now.format(PREVIEW_DATE_FMT), color = Color.White, style = MaterialTheme.typography.bodySmall)
                     val weather = content.lines.firstOrNull { it.label == "天气" }?.text.orEmpty()
-                    Text("${now.format(java.time.format.DateTimeFormatter.ofPattern("EEEE", java.util.Locale.CHINA))}  $weather",
-                        color = Color.White, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "${now.format(PREVIEW_WEEK_FMT)}  $weather",
+                        color = Color.White,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
             content.lines.firstOrNull { it.label == "地点" }?.let { line ->
-                Text(line.text, color = Color.White, style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold)
+                Text(
+                    line.text,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
@@ -435,30 +508,39 @@ private fun hasAnyLocationPermission(context: android.content.Context): Boolean 
 
 private fun focusOnTap(previewView: PreviewView?, controller: LifecycleCameraController, offset: Offset) {
     val view = previewView ?: return
-    val point = view.meteringPointFactory.createPoint(offset.x, offset.y) ?: return
-    controller.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point,
-        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-        .setAutoCancelDuration(3, java.util.concurrent.TimeUnit.SECONDS).build())
+    val point = view.meteringPointFactory.createPoint(offset.x, offset.y)
+    controller.cameraControl?.startFocusAndMetering(
+        FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .build()
+    )
 }
 
-// CameraUiState 扩展：计算预览内容（避免在 UI 层直接依赖 domain 逻辑）
 val CameraUiState.previewContent: WatermarkContent
     get() = WatermarkContent(
         title = config.title.trim().ifEmpty { WatermarkConfig.Default.title },
         lines = buildList {
-            if (config.showTime) add(com.lx.simplewatermarkcamera.domain.WatermarkLine("时间", "2024-01-01 12:00:00", icon = "🕒"))
-            if (config.showCoordinates) add(com.lx.simplewatermarkcamera.domain.WatermarkLine("坐标", "拍照时自动写入", icon = "🌐"))
-            if (config.showAltitude) add(com.lx.simplewatermarkcamera.domain.WatermarkLine("海拔", "拍照时自动写入", icon = "🏔️"))
+            if (config.showTime) add(WatermarkLine("时间", "实时写入", icon = "🕒"))
+            if (config.showCoordinates) add(WatermarkLine("坐标", "拍照时自动写入", icon = "🌐"))
+            if (config.showAltitude) add(WatermarkLine("海拔", "拍照时自动写入", icon = "🏔️"))
             if (config.showHeading) latestHeading?.let {
-                add(com.lx.simplewatermarkcamera.domain.WatermarkLine("方位", "${it.cardinalDirection} ${it.azimuthDegrees.toInt()}°", icon = "🧭"))
+                add(WatermarkLine("方位", "${it.cardinalDirection} ${it.azimuthDegrees.toInt()}°", icon = "🧭"))
             }
-            if (config.showWeather) add(com.lx.simplewatermarkcamera.domain.WatermarkLine("天气",
-                captureMetadata?.weather?.text ?: if (captureMetadata == null) "正在获取天气" else "天气未获取",
-                icon = "☀️"))
-            if (config.showAddress) add(com.lx.simplewatermarkcamera.domain.WatermarkLine("地点",
-                com.lx.simplewatermarkcamera.domain.WatermarkFormatter.formatLocation(captureMetadata?.location)
-                    ?: if (captureMetadata == null) "正在获取地点" else "地点未获取",
-                icon = "📍"))
+            if (config.showWeather) add(
+                WatermarkLine(
+                    "天气",
+                    captureMetadata?.weather?.text ?: if (captureMetadata == null) "正在后台获取天气" else "天气未获取",
+                    icon = "☀️",
+                )
+            )
+            if (config.showAddress) add(
+                WatermarkLine(
+                    "地点",
+                    WatermarkFormatter.formatLocation(captureMetadata?.location)
+                        ?: if (captureMetadata == null) "正在后台获取地点" else "地点未获取",
+                    icon = "📍",
+                )
+            )
         },
         logoPath = if (config.showLogo) config.logoPath else null,
     )

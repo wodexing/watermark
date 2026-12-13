@@ -122,6 +122,47 @@ object PhotoFileNameGenerator {
         .trim('_')
 }
 
+object StoragePathNormalizer {
+    fun normalizePublicRelativePath(raw: String, fallback: String): String {
+        val segments = mutableListOf<String>()
+        raw.replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "." }
+            .forEach { part ->
+                if (part == "..") {
+                    if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
+                } else {
+                    segments += part.replace(Regex("[:*?\"<>|]"), "_")
+                }
+            }
+        if (segments.isEmpty()) return fallback
+        val first = segments.first()
+        return when {
+            first.equals("Pictures", ignoreCase = true) ->
+                (listOf("Pictures") + segments.drop(1)).joinToString("/")
+            first.equals("DCIM", ignoreCase = true) ->
+                (listOf("DCIM") + segments.drop(1)).joinToString("/")
+            else ->
+                (listOf("Pictures") + segments).joinToString("/")
+        }
+    }
+
+    fun formatTreeDocumentId(treeDocId: String?): String? {
+        val id = treeDocId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val colonIndex = id.indexOf(':')
+        if (colonIndex < 0) return id
+        val volume = id.substring(0, colonIndex)
+        val relative = id.substring(colonIndex + 1).trim('/')
+        val volumeLabel = if (volume.equals("primary", ignoreCase = true)) {
+            "内部存储"
+        } else {
+            "存储卷($volume)"
+        }
+        return if (relative.isEmpty()) volumeLabel else "$volumeLabel / $relative"
+    }
+}
+
 object WatermarkLayoutCalculator {
     fun bottomCard(
         imageWidth: Int,

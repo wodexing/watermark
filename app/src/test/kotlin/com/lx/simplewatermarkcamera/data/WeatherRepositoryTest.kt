@@ -60,4 +60,22 @@ class WeatherRepositoryTest {
 
         assertEquals(2, calls)
     }
+
+    @Test
+    fun fallsBackToStaleCacheWhenNetworkFailsAfterTtl() = runTest {
+        var now = 1_000_000L
+        var shouldFail = false
+        val repo = WeatherRepository(nowProvider = { now }) {
+            if (shouldFail) null else snapshot("多云 18.5℃")
+        }
+
+        val initial = repo.currentWeather(location(39.9, 116.4))
+        assertEquals(WeatherSource.Network, initial?.source)
+
+        now += 15 * 60 * 1000L
+        shouldFail = true
+        val fallback = repo.currentWeather(location(39.9, 116.4))
+        assertEquals(WeatherSource.Cache, fallback?.source)
+        assertEquals("多云 18.5℃", fallback?.text)
+    }
 }

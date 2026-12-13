@@ -182,3 +182,15 @@ v13 照片列表多选后提供批量加水印入口，系统相册也支持 Get
 ## 2026-12-13 不被相册索引与 GitHub 同步
 
 v14 将新拍原图、水印图及编辑结果改为 files/photos 私有文件，原子写入后通过非导出的 FileProvider 返回内容 URI，不再插入 MediaStore 或调用媒体扫描。照片列表合并私有照片及旧公开照片；编辑器支持查找对应私有原图；WMS 选图使用 APP 内照片选择器，并可继续从系统相册选图。旧公开照片不迁移、不删除。卸载或清数据会移除私有照片，README 已记录。构建通过，测试设备 offline，未真机验证。用户授权将全部最新源码同步到 wodexing/watermark。
+
+## 2026-12-13 v15：拍照速度深度优化 + 水印图与无水印原图独立存储路径
+
+1. **拍照速度与渲染管线优化**：
+   - 消除快门前同步等待：点击“拍照”不再阻塞等待 `onPrepareCapture()` 或因无地址/无天气抛错中断，改为立即调用 `cameraController.takePicture`（使用独立相机 IO 线程池），快门完成即解锁按钮支持极速连拍，顶部显示后台处理队列数。
+   - 定位加速：`LocationRepository` 优先复用 45 秒内高新鲜度 `lastKnownLocation`；需实时定位时改为 `NETWORK_PROVIDER` 与 `GPS_PROVIDER` 并发竞速（首个返回即取消慢源），并新增 `%.4f,%.4f` 网格 10 分钟逆地理地址缓存与 1.5s `Geocoder` 超时保护，兼容 API 29。
+   - 天气加速：`WeatherRepository` 网络超时收敛至 3.5s，加入并发互斥去重与 1 小时内 `stale-on-failure` 断网旧缓存兜底。
+   - 渲染与磁盘 IO 加速：`WatermarkRenderer` 新增 `renderToStream` 流式直写 JPEG（消除 `ByteArrayOutputStream` + `toByteArray` 双份大图内存分配），缓存复用已解码的内置/个人 Logo 位图与粗体 `Typeface`；原图流式复制与水印渲染通过 `coroutineScope` 并行执行，并用 `Semaphore(2)` 控制并发峰值防止连拍 OOM。
+2. **有水印与无水印图片独立选择保存路径**：
+   - `WatermarkConfig` 与 `SettingsRepository` 新增带水印图、无水印原图两套独立存储配置（`AppPrivate` 私有隐藏目录、`PublicGallery` 系统相册自定义 `Pictures/` 或 `DCIM/` 子目录、`CustomFolder` SAF `OpenDocumentTree` 任意目录持久化授权），同时修复切换快速模板会重置非模板配置项与忽略 `saveOriginal` 开关的问题。
+   - `PhotoStorageRepository` 统一封装三类目标的流式写入、GPS EXIF 写入与异常自动回退私有目录兜底；`PhotoEditMetadataStore` 记录跨目录精确 `originalUri` 映射，配合 `PhotoGalleryActivity`（新增异步加载与全部/带水印/无水印/已编辑筛选）及 `PhotoEditorActivity` 实现跨目录浏览与二次编辑。
+   - 新增 `StoragePathNormalizerTest` 与 `WeatherRepositoryTest` 断网旧缓存回退单测。

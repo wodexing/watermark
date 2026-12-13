@@ -1,21 +1,69 @@
 package com.lx.simplewatermarkcamera.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
 import com.lx.simplewatermarkcamera.domain.LocationSnapshot
 import com.lx.simplewatermarkcamera.domain.PhotoFileNameGenerator
+import com.lx.simplewatermarkcamera.domain.StorageMode
+import com.lx.simplewatermarkcamera.domain.StoragePathNormalizer
+import com.lx.simplewatermarkcamera.domain.WatermarkConfig
+import kotlinx.coroutines.CancellationException
 import java.io.File
+import java.io.OutputStream
 import java.time.Instant
-
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class SavedPhotoResult(
     val watermarkedUri: Uri,
     val originalUri: Uri?,
+    val watermarkedPathLabel: String = "",
+    val originalPathLabel: String? = null,
+    val fellBackToPrivate: Boolean = false,
+)
+
+data class StorageTarget(
+    val mode: StorageMode,
+    val customTreeUri: String?,
+    val publicRelativePath: String,
+    val privateFolder: String,
+)
+
+data class SaveOutcome(
+    val uri: Uri,
+    val pathLabel: String,
+    val fellBackToPrivate: Boolean = false,
+)
+
+fun WatermarkConfig.watermarkedTarget(): StorageTarget = StorageTarget(
+    mode = watermarkedStorageMode,
+    customTreeUri = watermarkedCustomTreeUri,
+    publicRelativePath = watermarkedPublicRelativePath,
+    privateFolder = "Watermarked",
+)
+
+fun WatermarkConfig.originalTarget(): StorageTarget = StorageTarget(
+    mode = originalStorageMode,
+    customTreeUri = originalCustomTreeUri,
+    publicRelativePath = originalPublicRelativePath,
+    privateFolder = "Original",
+)
+
+fun WatermarkConfig.editedTarget(): StorageTarget = StorageTarget(
+    mode = watermarkedStorageMode,
+    customTreeUri = watermarkedCustomTreeUri,
+    publicRelativePath = watermarkedPublicRelativePath,
+    privateFolder = "Edited",
 )
 
 class PhotoStorageRepository(private val context: Context) {
+    private val privateStore = PrivatePhotoStore(context)
+
     fun createTempCaptureFile(): File {
         val dir = File(context.cacheDir, "captures").apply { mkdirs() }
         return File(dir, PhotoFileNameGenerator.generate(Instant.now(), "TEMP"))
@@ -23,12 +71,10 @@ class PhotoStorageRepository(private val context: Context) {
 
     fun cleanupOldTempFiles(maxAgeMs: Long = 24 * 60 * 60 * 1000L) {
         val dir = File(context.cacheDir, "captures")
-        if (!dir.exists() || !dir.isDirectory) return
+        if (!dir.isDirectory) return
         val now = System.currentTimeMillis()
         dir.listFiles()?.forEach { file ->
-            if (now - file.lastModified() > maxAgeMs) {
-                file.delete()
-            }
+            if (now - file.lastModified() > maxAgeMs) file.delete()
         }
     }
 
@@ -37,44 +83,348 @@ class PhotoStorageRepository(private val context: Context) {
         fileName: String,
         subFolder: String,
         locationForExif: LocationSnapshot? = null,
-    ): Uri {
-        val uri = PrivatePhotoStore(context).save(fileName, subFolder) { it.write(bytes) }
-        if (locationForExif != null) writeGpsExif(uri, locationForExif)
-        return uri
+    ): Uri = saveToPrivate(fileName, subFolder, locationForExif) { it.write(bytes) }
+
+    fun saveFileCopy(
+        source: File,
+        fileName: String,
+        target: StorageTarget,
+        locationForExif: LocationSnapshot? = null,
+    ): SaveOutcome = saveStream(fileName, target, locationForExif) { output ->
+        source.inputStream().buffered(IO_BUFFER_SIZE).use { input ->
+            input.copyTo(output, IO_BUFFER_SIZE)
+        }
     }
 
-    fun delete(uri: Uri) {
-        val privateFile = PrivatePhotoStore(context).fileFor(uri)
-        if (privateFile != null) privateFile.delete() else context.contentResolver.delete(uri, null, null)
-    }
-    private fun writeGpsExif(uri: Uri, location: LocationSnapshot) {
-        runCatching {
-            resolverOpenFileDescriptor(uri)?.use { pfd ->
-                val exif = ExifInterface(pfd.fileDescriptor)
-                exif.setGpsInfo(location)
-                exif.saveAttributes()
+    fun saveStream(
+        fileName: String,
+        target: StorageTarget,
+        locationForExif: LocationSnapshot? = null,
+        write: (OutputStream) -> Unit,
+    ): SaveOutcome {
+        return when (target.mode) {
+            StorageMode.AppPrivate -> SaveOutcome(
+                uri = saveToPrivate(fileName, target.privateFolder, locationForExif, write),
+                pathLabel = describePrivate(target.privateFolder),
+            )
+            StorageMode.PublicGallery -> try {
+                val normalized = normalizedPublicPath(target)
+                val uri = saveToMediaStore(fileName, normalized, locationForExif, write)
+                SaveOutcome(uri = uri, pathLabel = "系统相册 / $normalized")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                SaveOutcome(
+                    uri = saveToPrivate(fileName, target.privateFolder, locationForExif, write),
+                    pathLabel = describePrivate(target.privateFolder),
+                    fellBackToPrivate = true,
+                )
+            }
+            StorageMode.CustomFolder -> try {
+                val treeUriString = requireNotNull(target.customTreeUri?.takeIf { it.isNotBlank() })
+                val uri = saveToDocumentTree(fileName, Uri.parse(treeUriString), locationForExif, write)
+                SaveOutcome(uri = uri, pathLabel = describeCustomTree(treeUriString))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                SaveOutcome(
+                    uri = saveToPrivate(fileName, target.privateFolder, locationForExif, write),
+                    pathLabel = describePrivate(target.privateFolder),
+                    fellBackToPrivate = true,
+                )
             }
         }
     }
 
-    private fun resolverOpenFileDescriptor(uri: Uri) =
-        context.contentResolver.openFileDescriptor(uri, "rw")
+    fun describeTarget(target: StorageTarget): String = when (target.mode) {
+        StorageMode.AppPrivate -> describePrivate(target.privateFolder)
+        StorageMode.PublicGallery -> "系统相册 / ${normalizedPublicPath(target)}"
+        StorageMode.CustomFolder -> describeCustomTree(target.customTreeUri)
+    }
+
+    fun hasPersistedTreePermission(treeUriString: String?): Boolean {
+        val uri = treeUriString?.takeIf { it.isNotBlank() }?.let(Uri::parse) ?: return false
+        return context.contentResolver.persistedUriPermissions.any {
+            it.uri == uri && it.isReadPermission && it.isWritePermission
+        }
+    }
+
+    fun delete(uri: Uri) {
+        val privateFile = runCatching { privateStore.fileFor(uri) }.getOrNull()
+        if (privateFile != null) {
+            privateFile.delete()
+            return
+        }
+        val deletedByDoc = runCatching {
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                DocumentsContract.deleteDocument(context.contentResolver, uri)
+            } else false
+        }.getOrDefault(false)
+        if (!deletedByDoc) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+        }
+    }
+
+    fun listAllPhotos(config: WatermarkConfig): List<Uri> {
+        val entries = mutableListOf<Pair<Uri, Long>>()
+        entries += privateStore.listWithTimestamp()
+        entries += queryMediaStorePhotos(config)
+        listOfNotNull(config.watermarkedCustomTreeUri, config.originalCustomTreeUri)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .forEach { treeStr -> entries += queryTreePhotos(Uri.parse(treeStr)) }
+        val seen = HashSet<String>(entries.size)
+        return entries
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .filter { seen.add(it.toString()) }
+    }
+
+    fun findOriginal(uri: Uri, config: WatermarkConfig): Uri? {
+        PhotoEditMetadataStore(context).read(uri)?.originalUri
+            ?.let(Uri::parse)
+            ?.takeIf(::isReadableUri)
+            ?.let { return it }
+
+        val displayName = resolveDisplayName(uri) ?: return null
+        val originalName = PrivatePhotoStore.toOriginalName(displayName) ?: return null
+        privateStore.findByName("Original", originalName)?.let { return it }
+        config.originalCustomTreeUri?.takeIf { it.isNotBlank() }?.let { treeStr ->
+            findInDocumentTree(Uri.parse(treeStr), originalName)?.let { return it }
+        }
+        return findInMediaStoreByName(originalName)
+    }
+
+    private fun saveToPrivate(
+        fileName: String,
+        folder: String,
+        locationForExif: LocationSnapshot?,
+        write: (OutputStream) -> Unit,
+    ): Uri = privateStore.save(
+        fileName = fileName,
+        folder = folder,
+        afterFileSaved = { file ->
+            if (locationForExif != null) {
+                runCatching {
+                    ExifInterface(file.absolutePath).apply {
+                        setGpsInfo(locationForExif)
+                        saveAttributes()
+                    }
+                }
+            }
+        },
+        write = write,
+    )
+
+    private fun saveToMediaStore(
+        fileName: String,
+        relativePath: String,
+        locationForExif: LocationSnapshot?,
+        write: (OutputStream) -> Unit,
+    ): Uri {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)) {
+            "无法创建系统相册文件"
+        }
+        try {
+            val stream = requireNotNull(resolver.openOutputStream(uri)) { "无法写入系统相册文件" }
+            stream.buffered(IO_BUFFER_SIZE).use(write)
+            if (locationForExif != null) writeGpsExifToUri(uri, locationForExif)
+            val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, publish, null, null)
+            return uri
+        } catch (error: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw error
+        }
+    }
+
+    private fun saveToDocumentTree(
+        fileName: String,
+        treeUri: Uri,
+        locationForExif: LocationSnapshot?,
+        write: (OutputStream) -> Unit,
+    ): Uri {
+        val resolver = context.contentResolver
+        val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri),
+        )
+        val docUri = requireNotNull(
+            DocumentsContract.createDocument(resolver, parentDoc, "image/jpeg", fileName)
+        ) { "无法在所选目录创建照片" }
+        try {
+            val stream = requireNotNull(resolver.openOutputStream(docUri, "w")) { "无法写入所选目录" }
+            stream.buffered(IO_BUFFER_SIZE).use(write)
+            if (locationForExif != null) writeGpsExifToUri(docUri, locationForExif)
+            return docUri
+        } catch (error: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+            throw error
+        }
+    }
+
+    private fun writeGpsExifToUri(uri: Uri, location: LocationSnapshot) {
+        runCatching {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                ExifInterface(pfd.fileDescriptor).apply {
+                    setGpsInfo(location)
+                    saveAttributes()
+                }
+            }
+        }
+    }
+
+    private fun queryMediaStorePhotos(config: WatermarkConfig): List<Pair<Uri, Long>> = runCatching {
+        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val prefixes = listOf(
+            "Pictures/简易水印相机/",
+            "${StoragePathNormalizer.normalizePublicRelativePath(config.watermarkedPublicRelativePath, WatermarkConfig.DEFAULT_WATERMARKED_PUBLIC_PATH)}/",
+            "${StoragePathNormalizer.normalizePublicRelativePath(config.originalPublicRelativePath, WatermarkConfig.DEFAULT_ORIGINAL_PUBLIC_PATH)}/",
+        ).distinct()
+        val where = prefixes.joinToString(" OR ") { "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?" }
+        val args = prefixes.map { "$it%" }.toTypedArray()
+        val columns = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED)
+        val items = mutableListOf<Pair<Uri, Long>>()
+        context.contentResolver.query(
+            collection,
+            columns,
+            where,
+            args,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC",
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val dateIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            while (cursor.moveToNext()) {
+                val itemUri = Uri.withAppendedPath(collection, cursor.getLong(idIdx).toString())
+                items += itemUri to (cursor.getLong(dateIdx) * 1000L)
+            }
+        }
+        items
+    }.getOrDefault(emptyList())
+
+    private fun queryTreePhotos(treeUri: Uri): List<Pair<Uri, Long>> = runCatching {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri),
+        )
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        val items = mutableListOf<Pair<Uri, Long>>()
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1).orEmpty()
+                val mime = cursor.getString(2).orEmpty()
+                if (mime == "image/jpeg" || name.endsWith(".jpg", ignoreCase = true) || name.endsWith(".jpeg", ignoreCase = true)) {
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val modified = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                    items += docUri to modified
+                }
+            }
+        }
+        items
+    }.getOrDefault(emptyList())
+
+    private fun findInDocumentTree(treeUri: Uri, targetName: String): Uri? = runCatching {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri),
+        )
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        )
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val docId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1).orEmpty()
+                if (name.equals(targetName, ignoreCase = true)) {
+                    return@runCatching DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                }
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun findInMediaStoreByName(targetName: String): Uri? = runCatching {
+        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        context.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.Images.Media._ID),
+            "${MediaStore.Images.Media.DISPLAY_NAME}=?",
+            arrayOf(targetName),
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) Uri.withAppendedPath(collection, cursor.getLong(0).toString()) else null
+        }
+    }.getOrNull()
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        runCatching { privateStore.fileFor(uri)?.name }.getOrNull()?.let { return it }
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun isReadableUri(uri: Uri): Boolean = runCatching {
+        val privateFile = privateStore.fileFor(uri)
+        if (privateFile != null) return@runCatching privateFile.isFile
+        context.contentResolver.openInputStream(uri)?.use { true } ?: false
+    }.getOrDefault(false)
+
+    private fun normalizedPublicPath(target: StorageTarget): String {
+        val fallback = if (target.privateFolder == "Original") {
+            WatermarkConfig.DEFAULT_ORIGINAL_PUBLIC_PATH
+        } else {
+            WatermarkConfig.DEFAULT_WATERMARKED_PUBLIC_PATH
+        }
+        return StoragePathNormalizer.normalizePublicRelativePath(target.publicRelativePath, fallback)
+    }
+
+    private fun describePrivate(folder: String): String = "APP 私有目录 / $folder（相册隐藏）"
+
+    private fun describeCustomTree(treeUriString: String?): String {
+        if (treeUriString.isNullOrBlank()) return "未选择文件夹（自动回退私有目录）"
+        val formatted = runCatching {
+            val uri = Uri.parse(treeUriString)
+            StoragePathNormalizer.formatTreeDocumentId(DocumentsContract.getTreeDocumentId(uri))
+        }.getOrNull()
+        val label = formatted ?: treeUriString
+        return if (hasPersistedTreePermission(treeUriString)) {
+            "自定义目录 / $label"
+        } else {
+            "自定义目录（授权失效，需重选） / $label"
+        }
+    }
 
     companion object {
+        private const val IO_BUFFER_SIZE = 64 * 1024
+
         fun ExifInterface.setGpsInfo(location: LocationSnapshot) {
             val lat = location.latitude
-            val latRef = if (lat >= 0) "N" else "S"
-            setAttribute(ExifInterface.TAG_GPS_LATITUDE, decToDms(Math.abs(lat)))
-            setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, latRef)
+            setAttribute(ExifInterface.TAG_GPS_LATITUDE, decToDms(abs(lat)))
+            setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, if (lat >= 0) "N" else "S")
 
             val lon = location.longitude
-            val lonRef = if (lon >= 0) "E" else "W"
-            setAttribute(ExifInterface.TAG_GPS_LONGITUDE, decToDms(Math.abs(lon)))
-            setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, lonRef)
+            setAttribute(ExifInterface.TAG_GPS_LONGITUDE, decToDms(abs(lon)))
+            setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, if (lon >= 0) "E" else "W")
 
             location.altitudeMeters?.let { altitude ->
                 val altRef = if (altitude >= 0) "0" else "1"
-                val altRatio = "${(Math.abs(altitude) * 1000).toInt()}/1000"
+                val altRatio = "${(abs(altitude) * 1000).toInt()}/1000"
                 setAttribute(ExifInterface.TAG_GPS_ALTITUDE, altRatio)
                 setAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF, altRef)
             }
