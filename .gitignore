@@ -1,0 +1,26 @@
+# Gradle
+.gradle/
+build/
+**/build/
+
+# Local machine files
+local.properties
+*.iml
+.idea/
+
+# Signing / secrets
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# Stray reference images at the project root (e.g. AI-generated mockups)
+# Real app assets live under app/src/main/res/
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+
+# OS files
+.DS_Store
+Thumbs.db
