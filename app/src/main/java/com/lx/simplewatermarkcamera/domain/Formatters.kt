@@ -161,6 +161,12 @@ object StoragePathNormalizer {
         }
         return if (relative.isEmpty()) volumeLabel else "$volumeLabel / $relative"
     }
+
+    fun isOriginalPhotoName(name: String): Boolean =
+        ORIGINAL_NAME_REGEX.matches(name.trim())
+
+    private val ORIGINAL_NAME_REGEX =
+        Regex("^.+_ORIGINAL(?:\\s*\\(\\d+\\)|_\\d+)?\\.jpe?g$", RegexOption.IGNORE_CASE)
 }
 
 object WatermarkLayoutCalculator {

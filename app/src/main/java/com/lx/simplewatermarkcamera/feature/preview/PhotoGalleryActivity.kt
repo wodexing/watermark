@@ -29,18 +29,21 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import coil.compose.AsyncImage
 import com.lx.simplewatermarkcamera.data.PhotoStorageRepository
 import com.lx.simplewatermarkcamera.data.SettingsRepository
+import com.lx.simplewatermarkcamera.data.watermarkedTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,6 +57,11 @@ private enum class GalleryFilter(val label: String) {
 
 class PhotoGalleryActivity : ComponentActivity() {
     private var images by mutableStateOf<List<Uri>>(emptyList())
+    private var watermarkedPathLabel by mutableStateOf("")
+    private var showAllUploadPaths by mutableStateOf(false)
+    private val isPickingForUpload: Boolean
+        get() = intent.getBooleanExtra("pick_for_upload", false)
+
     private val picked = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.size == 1) openEditor(uris.first()) else if (uris.isNotEmpty()) openBatch(uris)
     }
@@ -65,10 +73,16 @@ class PhotoGalleryActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Gallery(
                         images = images,
+                        picking = isPickingForUpload,
+                        watermarkedPathLabel = watermarkedPathLabel,
+                        showAllUploadPaths = showAllUploadPaths,
+                        onToggleShowAllUploadPaths = { checked ->
+                            showAllUploadPaths = checked
+                            reloadPhotos()
+                        },
                         onPick = { picked.launch("image/*") },
                         onEdit = ::openEditor,
                         onBatch = ::openBatch,
-                        picking = intent.getBooleanExtra("pick_for_upload", false),
                     )
                 }
             }
@@ -77,16 +91,31 @@ class PhotoGalleryActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        reloadPhotos()
+    }
+
+    private fun reloadPhotos() {
+        val picking = isPickingForUpload
+        val includeAllPaths = !picking || showAllUploadPaths
         lifecycleScope.launch {
-            images = withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 val config = SettingsRepository(this@PhotoGalleryActivity).currentConfig()
-                PhotoStorageRepository(this@PhotoGalleryActivity).listAllPhotos(config)
+                val repo = PhotoStorageRepository(this@PhotoGalleryActivity)
+                val label = repo.describeTarget(config.watermarkedTarget())
+                val list = if (includeAllPaths) {
+                    repo.listAllPhotos(config)
+                } else {
+                    repo.listWatermarkedPathPhotos(config)
+                }
+                label to list
             }
+            watermarkedPathLabel = loaded.first
+            images = loaded.second
         }
     }
 
     private fun openEditor(uri: Uri) {
-        if (intent.getBooleanExtra("pick_for_upload", false)) {
+        if (isPickingForUpload) {
             openBatch(listOf(uri))
             return
         }
@@ -95,7 +124,7 @@ class PhotoGalleryActivity : ComponentActivity() {
 
     private fun openBatch(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        if (intent.getBooleanExtra("pick_for_upload", false)) {
+        if (isPickingForUpload) {
             setResult(RESULT_OK, Intent().putStringArrayListExtra("photo_uris", ArrayList(uris.map(Uri::toString))))
             finish()
             return
@@ -111,66 +140,120 @@ class PhotoGalleryActivity : ComponentActivity() {
 @Composable
 private fun Gallery(
     images: List<Uri>,
+    picking: Boolean,
+    watermarkedPathLabel: String,
+    showAllUploadPaths: Boolean,
+    onToggleShowAllUploadPaths: (Boolean) -> Unit,
     onPick: () -> Unit,
     onEdit: (Uri) -> Unit,
     onBatch: (List<Uri>) -> Unit,
-    picking: Boolean,
 ) {
     var filter by remember { mutableStateOf(GalleryFilter.All) }
     var previewIndex by remember { mutableStateOf<Int?>(null) }
     var selected by remember { mutableStateOf<Set<Uri>>(emptySet()) }
-    val filteredImages = remember(images, filter) {
-        images.filter { matchesFilter(it, filter) }
+
+    val filteredImages = remember(images, filter, picking, showAllUploadPaths) {
+        if (picking && !showAllUploadPaths) {
+            images
+        } else {
+            images.filter { matchesFilter(it, filter) }
+        }
+    }
+
+    LaunchedEffect(images) {
+        val allowed = images.toSet()
+        selected = selected.filterTo( linkedSetOf() ) { it in allowed }
+        if (previewIndex != null && filteredImages.isEmpty()) {
+            previewIndex = null
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
-        Text("照片", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(16.dp))
-        FilterBar(
-            current = filter,
-            onSelect = {
-                filter = it
-                previewIndex = null
-            },
+        Text(
+            if (picking) "选择上传照片" else "照片",
+            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
         )
+
+        if (picking) {
+            UploadPathScopeHeader(
+                watermarkedPathLabel = watermarkedPathLabel,
+                showAllUploadPaths = showAllUploadPaths,
+                onToggleShowAll = { checked ->
+                    previewIndex = null
+                    filter = GalleryFilter.All
+                    onToggleShowAllUploadPaths(checked)
+                },
+            )
+        }
+
+        if (!picking || showAllUploadPaths) {
+            FilterBar(
+                current = filter,
+                onSelect = {
+                    filter = it
+                    previewIndex = null
+                },
+            )
+        }
+
         if (selected.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Button(onClick = { onBatch(images.filter { it in selected }) }) {
+                Button(onClick = { onBatch(filteredImages.filter { it in selected }.ifEmpty { images.filter { it in selected } }) }) {
                     Text(if (picking) "确认上传（${selected.size}张）" else "批量加水印（${selected.size}张）")
                 }
                 OutlinedButton(onClick = { selected = emptySet() }) { Text("取消勾选") }
             }
         }
+
         if (previewIndex == null || filteredImages.isEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(onClick = onPick) { Text("从系统相册选择") }
-                if (!picking && selected.size == 1) {
-                    Button(onClick = { onEdit(selected.first()) }) { Text("编辑选中照片") }
+            if (!picking || showAllUploadPaths) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(onClick = onPick) { Text("从系统相册选择") }
+                    if (!picking && selected.size == 1) {
+                        Button(onClick = { onEdit(selected.first()) }) { Text("编辑选中照片") }
+                    }
                 }
             }
-            LazyVerticalGrid(columns = GridCells.Fixed(3)) {
-                items(filteredImages, key = { it.toString() }) { uri ->
-                    Box(Modifier.size(120.dp)) {
-                        AsyncImage(
-                            model = uri,
-                            contentDescription = "预览照片",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize().clickable {
-                                previewIndex = filteredImages.indexOf(uri).takeIf { it >= 0 }
-                            },
-                        )
-                        Checkbox(
-                            checked = uri in selected,
-                            onCheckedChange = { checked ->
-                                selected = if (checked) selected + uri else selected - uri
-                            },
-                            modifier = Modifier.align(Alignment.TopEnd),
-                        )
+            if (filteredImages.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        if (picking && !showAllUploadPaths) {
+                            "有水印图片路径下暂无照片，可勾选上方“全部图片”查看其他路径"
+                        } else {
+                            "暂无照片"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFB7C8BF),
+                        modifier = Modifier.padding(24.dp),
+                    )
+                }
+            } else {
+                LazyVerticalGrid(columns = GridCells.Fixed(3)) {
+                    items(filteredImages, key = { it.toString() }) { uri ->
+                        Box(Modifier.size(120.dp)) {
+                            AsyncImage(
+                                model = uri,
+                                contentDescription = "预览照片",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize().clickable {
+                                    previewIndex = filteredImages.indexOf(uri).takeIf { it >= 0 }
+                                },
+                            )
+                            Checkbox(
+                                checked = uri in selected,
+                                onCheckedChange = { checked ->
+                                    selected = if (checked) selected + uri else selected - uri
+                                },
+                                modifier = Modifier.align(Alignment.TopEnd),
+                            )
+                        }
                     }
                 }
             }
@@ -214,9 +297,43 @@ private fun Gallery(
 }
 
 @Composable
+private fun UploadPathScopeHeader(
+    watermarkedPathLabel: String,
+    showAllUploadPaths: Boolean,
+    onToggleShowAll: (Boolean) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)) {
+        Text(
+            text = if (showAllUploadPaths) {
+                "当前范围：全部路径图片（含无水印原图与其他目录）"
+            } else {
+                "当前范围：仅显示有水印图片路径（${watermarkedPathLabel.ifBlank { "默认水印目录" }}）"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = Color(0xFFB7C8BF),
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onToggleShowAll(!showAllUploadPaths) },
+        ) {
+            Checkbox(
+                checked = showAllUploadPaths,
+                onCheckedChange = onToggleShowAll,
+            )
+            Text(
+                text = "全部图片（显示无水印原图及其他路径图片）",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
+}
+
+@Composable
 private fun FilterBar(current: GalleryFilter, onSelect: (GalleryFilter) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         GalleryFilter.entries.forEach { item ->

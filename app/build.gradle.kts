@@ -11,7 +11,7 @@ android {
         applicationId = "com.lx.simplewatermarkcamera"
         minSdk = 29
         targetSdk = 34
-        versionCode = 15
+        versionCode = 16
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -30,7 +30,7 @@ android {
         debug {
             isMinifyEnabled = false
             applicationIdSuffix = ".rebuilt"
-            versionNameSuffix = "-rebuilt.15"
+            versionNameSuffix = "-rebuilt.16"
         }
     }
 

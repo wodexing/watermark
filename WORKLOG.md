@@ -194,3 +194,8 @@ v14 将新拍原图、水印图及编辑结果改为 files/photos 私有文件�
    - `WatermarkConfig` 与 `SettingsRepository` 新增带水印图、无水印原图两套独立存储配置（`AppPrivate` 私有隐藏目录、`PublicGallery` 系统相册自定义 `Pictures/` 或 `DCIM/` 子目录、`CustomFolder` SAF `OpenDocumentTree` 任意目录持久化授权），同时修复切换快速模板会重置非模板配置项与忽略 `saveOriginal` 开关的问题。
    - `PhotoStorageRepository` 统一封装三类目标的流式写入、GPS EXIF 写入与异常自动回退私有目录兜底；`PhotoEditMetadataStore` 记录跨目录精确 `originalUri` 映射，配合 `PhotoGalleryActivity`（新增异步加载与全部/带水印/无水印/已编辑筛选）及 `PhotoEditorActivity` 实现跨目录浏览与二次编辑。
    - 新增 `StoragePathNormalizerTest` 与 `WeatherRepositoryTest` 断网旧缓存回退单测。
+
+## 2026-12-13 v16：扫码上传选图默认仅展示有水印图片路径
+
+- `PhotoStorageRepository` 新增 `listWatermarkedPathPhotos(config)`（配合 `PrivatePhotoStore.listFoldersWithTimestamp` 与 `StoragePathNormalizer.isOriginalPhotoName`），仅扫描当前生效的带水印图片路径（`AppPrivate` 下的 `Watermarked`/`Edited`、`PublicGallery` 下的带水印子目录或 `CustomFolder` 下的带水印目录），即使两类路径指向同一文件夹也自动剔除 `_ORIGINAL` 原图。
+- `PhotoGalleryActivity` 在扫码上传模式（`pick_for_upload = true`）下默认仅显示有水印图片路径，并在顶部提供“全部图片（显示无水印原图及其他路径图片）”复选框；勾选后才加载其他路径及系统相册入口，取消勾选时自动清理非当前可见列表中的已勾选 URI。

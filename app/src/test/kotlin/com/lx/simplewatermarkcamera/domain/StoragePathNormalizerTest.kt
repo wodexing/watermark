@@ -37,4 +37,13 @@ class StoragePathNormalizerTest {
         assertEquals("IMG_20261213_150000_123_ORIGINAL.jpg", PrivatePhotoStore.toOriginalName("IMG_20261213_150000_123_WM (1).jpg"))
         assertNull(PrivatePhotoStore.toOriginalName("IMG_20261213_150000_123_ORIGINAL.jpg"))
     }
+
+    @Test
+    fun detectsOriginalPhotoNamesAccurately() {
+        org.junit.Assert.assertTrue(StoragePathNormalizer.isOriginalPhotoName("IMG_20261213_150000_123_ORIGINAL.jpg"))
+        org.junit.Assert.assertTrue(StoragePathNormalizer.isOriginalPhotoName("IMG_20261213_150000_123_ORIGINAL (1).JPG"))
+        org.junit.Assert.assertTrue(StoragePathNormalizer.isOriginalPhotoName("IMG_20261213_150000_123_ORIGINAL_2.jpeg"))
+        org.junit.Assert.assertFalse(StoragePathNormalizer.isOriginalPhotoName("IMG_20261213_150000_123_WM.jpg"))
+        org.junit.Assert.assertFalse(StoragePathNormalizer.isOriginalPhotoName("EDIT_1700000000_0.jpg"))
+    }
 }

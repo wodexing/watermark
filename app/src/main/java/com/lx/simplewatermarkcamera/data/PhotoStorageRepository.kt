@@ -168,11 +168,43 @@ class PhotoStorageRepository(private val context: Context) {
     fun listAllPhotos(config: WatermarkConfig): List<Uri> {
         val entries = mutableListOf<Pair<Uri, Long>>()
         entries += privateStore.listWithTimestamp()
-        entries += queryMediaStorePhotos(config)
+        entries += queryMediaStorePhotos(
+            prefixes = listOf(
+                "Pictures/简易水印相机/",
+                "${StoragePathNormalizer.normalizePublicRelativePath(config.watermarkedPublicRelativePath, WatermarkConfig.DEFAULT_WATERMARKED_PUBLIC_PATH)}/",
+                "${StoragePathNormalizer.normalizePublicRelativePath(config.originalPublicRelativePath, WatermarkConfig.DEFAULT_ORIGINAL_PUBLIC_PATH)}/",
+            ).distinct(),
+            excludeOriginals = false,
+        )
         listOfNotNull(config.watermarkedCustomTreeUri, config.originalCustomTreeUri)
             .filter { it.isNotBlank() }
             .distinct()
-            .forEach { treeStr -> entries += queryTreePhotos(Uri.parse(treeStr)) }
+            .forEach { treeStr -> entries += queryTreePhotos(Uri.parse(treeStr), excludeOriginals = false) }
+        return deduplicateByTimestamp(entries)
+    }
+
+    fun listWatermarkedPathPhotos(config: WatermarkConfig): List<Uri> {
+        val entries: List<Pair<Uri, Long>> = when (config.watermarkedStorageMode) {
+            StorageMode.AppPrivate -> privateStore.listFoldersWithTimestamp(setOf("Watermarked", "Edited"))
+            StorageMode.PublicGallery -> {
+                val wmPrefix = "${normalizedPublicPath(config.watermarkedTarget())}/"
+                queryMediaStorePhotos(prefixes = listOf(wmPrefix), excludeOriginals = true)
+            }
+            StorageMode.CustomFolder -> {
+                val treeStr = config.watermarkedCustomTreeUri?.takeIf {
+                    it.isNotBlank() && hasPersistedTreePermission(it)
+                }
+                if (treeStr != null) {
+                    queryTreePhotos(Uri.parse(treeStr), excludeOriginals = true)
+                } else {
+                    privateStore.listFoldersWithTimestamp(setOf("Watermarked", "Edited"))
+                }
+            }
+        }
+        return deduplicateByTimestamp(entries)
+    }
+
+    private fun deduplicateByTimestamp(entries: List<Pair<Uri, Long>>): List<Uri> {
         val seen = HashSet<String>(entries.size)
         return entries
             .sortedByDescending { it.second }
@@ -281,16 +313,19 @@ class PhotoStorageRepository(private val context: Context) {
         }
     }
 
-    private fun queryMediaStorePhotos(config: WatermarkConfig): List<Pair<Uri, Long>> = runCatching {
+    private fun queryMediaStorePhotos(
+        prefixes: List<String>,
+        excludeOriginals: Boolean,
+    ): List<Pair<Uri, Long>> = runCatching {
+        if (prefixes.isEmpty()) return@runCatching emptyList()
         val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val prefixes = listOf(
-            "Pictures/简易水印相机/",
-            "${StoragePathNormalizer.normalizePublicRelativePath(config.watermarkedPublicRelativePath, WatermarkConfig.DEFAULT_WATERMARKED_PUBLIC_PATH)}/",
-            "${StoragePathNormalizer.normalizePublicRelativePath(config.originalPublicRelativePath, WatermarkConfig.DEFAULT_ORIGINAL_PUBLIC_PATH)}/",
-        ).distinct()
         val where = prefixes.joinToString(" OR ") { "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?" }
         val args = prefixes.map { "$it%" }.toTypedArray()
-        val columns = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED)
+        val columns = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DISPLAY_NAME,
+        )
         val items = mutableListOf<Pair<Uri, Long>>()
         context.contentResolver.query(
             collection,
@@ -301,7 +336,10 @@ class PhotoStorageRepository(private val context: Context) {
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val dateIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             while (cursor.moveToNext()) {
+                val name = cursor.getString(nameIdx).orEmpty()
+                if (excludeOriginals && StoragePathNormalizer.isOriginalPhotoName(name)) continue
                 val itemUri = Uri.withAppendedPath(collection, cursor.getLong(idIdx).toString())
                 items += itemUri to (cursor.getLong(dateIdx) * 1000L)
             }
@@ -309,7 +347,10 @@ class PhotoStorageRepository(private val context: Context) {
         items
     }.getOrDefault(emptyList())
 
-    private fun queryTreePhotos(treeUri: Uri): List<Pair<Uri, Long>> = runCatching {
+    private fun queryTreePhotos(
+        treeUri: Uri,
+        excludeOriginals: Boolean,
+    ): List<Pair<Uri, Long>> = runCatching {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
             treeUri,
             DocumentsContract.getTreeDocumentId(treeUri),
@@ -325,6 +366,7 @@ class PhotoStorageRepository(private val context: Context) {
             while (cursor.moveToNext()) {
                 val docId = cursor.getString(0) ?: continue
                 val name = cursor.getString(1).orEmpty()
+                if (excludeOriginals && StoragePathNormalizer.isOriginalPhotoName(name)) continue
                 val mime = cursor.getString(2).orEmpty()
                 if (mime == "image/jpeg" || name.endsWith(".jpg", ignoreCase = true) || name.endsWith(".jpeg", ignoreCase = true)) {
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)

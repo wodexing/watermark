@@ -35,13 +35,21 @@ class PrivatePhotoStore(private val context: Context) {
 
     fun list(): List<Uri> = listWithTimestamp().map { it.first }
 
-    fun listWithTimestamp(): List<Pair<Uri, Long>> {
+    fun listWithTimestamp(): List<Pair<Uri, Long>> = listFoldersWithTimestamp(ALLOWED_FOLDERS)
+
+    fun listFoldersWithTimestamp(folders: Set<String>): List<Pair<Uri, Long>> {
         if (!root.isDirectory) return emptyList()
-        return root.walkTopDown()
-            .filter { it.isFile && it.extension.equals("jpg", ignoreCase = true) }
-            .sortedByDescending { it.lastModified() }
-            .map { uriFor(it) to it.lastModified() }
-            .toList()
+        return folders
+            .filter { it in ALLOWED_FOLDERS }
+            .map { File(root, it) }
+            .filter { it.isDirectory }
+            .flatMap { dir ->
+                dir.walkTopDown()
+                    .filter { it.isFile && it.extension.equals("jpg", ignoreCase = true) }
+                    .map { uriFor(it) to it.lastModified() }
+                    .toList()
+            }
+            .sortedByDescending { it.second }
     }
 
     fun fileFor(uri: Uri): File? {
