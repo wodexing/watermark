@@ -124,23 +124,18 @@ class WmsUploadActivity : ComponentActivity() {
         busy = true; choose.isEnabled = false; send.visibility = android.view.View.GONE
         val batch = photos.toList()
         worker.execute {
-            var done = 0L
-            val total = batch.sumOf { it.size }
+            val total = batch.sumOf { it.size }.coerceAtLeast(1)
             val started = System.nanoTime()
             runCatching {
-                batch.forEachIndexed { index, photo ->
-                    uploadOne(photo) { current ->
-                        val bytes = done + current
-                        val seconds = (System.nanoTime() - started) / 1e9
-                        runOnUiThread {
-                            progress.progress = (bytes * 1000 / total).toInt()
-                            status.text = "第 ${index + 1}/${batch.size} 张 · ${bytes * 100 / total}%\n${size(bytes)} / ${size(total)}\n${size((bytes / seconds.coerceAtLeast(0.1)).toLong())}/秒\n传输完成后等待 WMS 确认"
-                        }
+                uploadBatch(batch) { bytes ->
+                    val seconds = (System.nanoTime() - started) / 1e9
+                    runOnUiThread {
+                        progress.progress = (bytes * 1000 / total).toInt()
+                        status.text = "${batch.size} 张一起上传 · ${bytes * 100 / total}%\n${size(bytes)} / ${size(total)}\n${size((bytes / seconds.coerceAtLeast(0.1)).toLong())}/秒\n传输完成后等待 WMS 确认"
                     }
-                    done += photo.size
-                    completed++
-                    photos = photos.drop(1)
                 }
+                completed += batch.size
+                photos = emptyList()
                 runOnUiThread {
                     progress.progress = 1000
                     status.text = "${batch.size} 张照片上传成功，正在返回拍照…"
@@ -149,21 +144,29 @@ class WmsUploadActivity : ComponentActivity() {
                     status.postDelayed({ if (!isFinishing) finish() }, 1200)
                 }
             }.onFailure { error ->
+                val closed = error.message.orEmpty().let { it.contains("关闭") || it.contains("closed", true) || it.contains("过期") }
                 runOnUiThread {
-                    status.text = "上传未完成：${error.message}\n剩余 ${photos.size} 张。网络中断时请先在电脑核对，避免重复上传。"
+                    status.text = if (closed) {
+                        "上传未完成：${error.message}\n这 ${batch.size} 张都没有上传。请在电脑端重新获取二维码后再扫码上传。"
+                    } else {
+                        "上传未完成：${error.message}\n这 ${batch.size} 张都没有上传，可点“重试”。网络中断时请先在电脑核对，避免重复上传。"
+                    }
                     busy = false
-                    choose.isEnabled = remaining() > 0
-                    send.visibility = if (photos.isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+                    choose.isEnabled = !closed && remaining() > 0
+                    send.visibility = if (!closed && photos.isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
                 }
             }
         }
     }
 
-    private fun uploadOne(photo: Photo, report: (Long) -> Unit) {
+    private fun uploadBatch(batch: List<Photo>, report: (Long) -> Unit): JSONObject {
         val boundary = "Watermark${System.nanoTime()}"
-        val name = photo.name.replace(Regex("[\\r\\n\"\\\\]"), "_")
-        val mime = contentResolver.getType(photo.uri) ?: "image/jpeg"
-        val head = "--$boundary\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"$name\"\r\nContent-Type: $mime\r\n\r\n".toByteArray()
+        val heads = batch.mapIndexed { index, photo ->
+            val name = photo.name.replace(Regex("[\\r\\n\"\\\\]"), "_")
+            val mime = contentResolver.getType(photo.uri) ?: "image/jpeg"
+            val lead = if (index == 0) "" else "\r\n"
+            "$lead--$boundary\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"$name\"\r\nContent-Type: $mime\r\n\r\n".toByteArray()
+        }
         val tail = "\r\n--$boundary--\r\n".toByteArray()
         val conn = connection("$page/files")
         try {
@@ -171,24 +174,29 @@ class WmsUploadActivity : ComponentActivity() {
             conn.setRequestProperty("X-CSRF-TOKEN", csrf)
             conn.setRequestProperty("Accept", "application/json")
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-            conn.setFixedLengthStreamingMode(head.size + photo.size + tail.size)
+            conn.setFixedLengthStreamingMode(heads.sumOf { it.size.toLong() } + batch.sumOf { it.size } + tail.size)
             conn.outputStream.use { output ->
-                output.write(head)
-                contentResolver.openInputStream(photo.uri)!!.use { input ->
-                    val buffer = ByteArray(65536); var sent = 0L; var last = 0L
-                    while (true) {
-                        val count = input.read(buffer); if (count < 0) break
-                        output.write(buffer, 0, count); sent += count
-                        val now = System.currentTimeMillis()
-                        if (now - last > 150 || sent == photo.size) { report(sent); last = now }
+                val buffer = ByteArray(65536); var sent = 0L; var last = 0L
+                batch.forEachIndexed { index, photo ->
+                    output.write(heads[index])
+                    var written = 0L
+                    (contentResolver.openInputStream(photo.uri) ?: error("无法读取照片 ${photo.name}")).use { input ->
+                        while (true) {
+                            val count = input.read(buffer); if (count < 0) break
+                            output.write(buffer, 0, count); sent += count; written += count
+                            val now = System.currentTimeMillis()
+                            if (now - last > 150) { report(sent); last = now }
+                        }
                     }
+                    check(written == photo.size) { "照片 ${photo.name} 在上传过程中发生变化，请重新选择" }
                 }
                 output.write(tail)
+                report(sent)
             }
             val code = conn.responseCode
             val response = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
             require(code in 200..299) { runCatching { JSONObject(response).optString("message") }.getOrDefault("").ifBlank { "WMS 返回 $code，请重新扫码或重试" } }
-            JSONObject(response)
+            return JSONObject(response)
         } finally { conn.disconnect() }
     }
 
