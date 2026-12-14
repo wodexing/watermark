@@ -37,9 +37,9 @@ class WmsUploadActivity : ComponentActivity() {
                 } ?: error("无法读取照片")
             }
             require(photos.all { it.size in 1..(20L * 1024 * 1024) }) { "请选择单张不超过 20 MB 的照片" }
-            status.text = "已选择 ${photos.size} 张，共 ${size(photos.sumOf { it.size })}"
-            send.isEnabled = photos.isNotEmpty()
-        }.onFailure { photos = emptyList(); send.isEnabled = false; status.text = it.message }
+            status.text = "已选择 ${photos.size} 张，共 ${size(photos.sumOf { it.size })}，开始上传…"
+            upload()
+        }.onFailure { photos = emptyList(); send.visibility = android.view.View.GONE; status.text = it.message }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,8 +55,8 @@ class WmsUploadActivity : ComponentActivity() {
         root.addView(status)
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
         root.addView(progress, LinearLayout.LayoutParams(-1, -2))
-        choose = Button(this).apply { text = "选择照片"; isEnabled = false; setOnClickListener { picker.launch(android.content.Intent(this@WmsUploadActivity, com.lx.simplewatermarkcamera.feature.preview.PhotoGalleryActivity::class.java).putExtra("pick_for_upload", true)) } }
-        send = Button(this).apply { text = "开始上传"; isEnabled = false; setOnClickListener { upload() } }
+        choose = Button(this).apply { text = "选择照片"; isEnabled = false; setOnClickListener { openPicker() } }
+        send = Button(this).apply { text = "重试剩余照片"; visibility = android.view.View.GONE; setOnClickListener { upload() } }
         root.addView(choose); root.addView(send)
         root.addView(Button(this).apply { text = "返回"; setOnClickListener { if (!busy) finish() else Toast.makeText(context, "正在上传，请等待完成", Toast.LENGTH_SHORT).show() } })
         setContentView(root)
@@ -80,14 +80,26 @@ class WmsUploadActivity : ComponentActivity() {
                     csrf = Regex("<meta\\s+name=[\"']csrf-token[\"']\\s+content=[\"']([^\"']+)").find(html)?.groupValues?.get(1)
                         ?: error("无法读取上传凭证，请重新扫码")
                 } finally { conn.disconnect() }
-                runOnUiThread { status.text = "连接成功，请选择照片（最多 20 张，单张 20 MB）"; choose.isEnabled = true }
+                runOnUiThread {
+                    status.text = "连接成功，请选择照片（最多 20 张，单张 20 MB），选好后自动上传"
+                    choose.isEnabled = true
+                    openPicker()
+                }
             }.onFailure { runOnUiThread { status.text = it.message } }
         }
     }
 
+    private fun openPicker() {
+        if (busy || isFinishing) return
+        picker.launch(
+            android.content.Intent(this, com.lx.simplewatermarkcamera.feature.preview.PhotoGalleryActivity::class.java)
+                .putExtra("pick_for_upload", true)
+        )
+    }
+
     private fun upload() {
         if (busy || photos.isEmpty()) return
-        busy = true; choose.isEnabled = false; send.isEnabled = false
+        busy = true; choose.isEnabled = false; send.visibility = android.view.View.GONE
         val batch = photos.toList()
         worker.execute {
             var done = 0L
@@ -107,9 +119,21 @@ class WmsUploadActivity : ComponentActivity() {
                     completed++
                     photos = photos.drop(1)
                 }
-                runOnUiThread { progress.progress = 1000; status.text = "${batch.size} 张照片上传成功。请在电脑端提交业务表单。" }
-            }.onFailure { error -> runOnUiThread { status.text = "上传未完成：${error.message}\n剩余 ${photos.size} 张。网络中断时请先在电脑核对，避免重复上传。" } }
-            runOnUiThread { busy = false; choose.isEnabled = completed < 20; send.isEnabled = photos.isNotEmpty(); send.text = "重试剩余照片" }
+                runOnUiThread {
+                    progress.progress = 1000
+                    status.text = "${batch.size} 张照片上传成功，正在返回拍照…"
+                    Toast.makeText(this, "${batch.size} 张照片已上传到 WMS，请在电脑端提交业务表单", Toast.LENGTH_LONG).show()
+                    busy = false
+                    status.postDelayed({ if (!isFinishing) finish() }, 1200)
+                }
+            }.onFailure { error ->
+                runOnUiThread {
+                    status.text = "上传未完成：${error.message}\n剩余 ${photos.size} 张。网络中断时请先在电脑核对，避免重复上传。"
+                    busy = false
+                    choose.isEnabled = completed < 20
+                    send.visibility = if (photos.isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+                }
+            }
         }
     }
 

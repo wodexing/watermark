@@ -655,7 +655,7 @@ class PhotoEditorActivity : ComponentActivity() {
             Toast.makeText(this, "正在获取地点和天气，请稍候再保存", Toast.LENGTH_SHORT).show()
             return
         }
-        if (batchUris.isNotEmpty() || isChosenOriginalFile) {
+        if (batchUris.isNotEmpty() || isChosenOriginalFile || stamp) {
             saveImages(overwriteCurrent = false)
             return
         }
