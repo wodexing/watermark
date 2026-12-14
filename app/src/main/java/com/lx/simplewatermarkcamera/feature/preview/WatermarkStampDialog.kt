@@ -25,6 +25,7 @@ import com.lx.simplewatermarkcamera.domain.HeadingSnapshot
 import com.lx.simplewatermarkcamera.domain.LocationSnapshot
 import com.lx.simplewatermarkcamera.domain.OpacityLevel
 import com.lx.simplewatermarkcamera.domain.WatermarkConfig
+import com.lx.simplewatermarkcamera.domain.WatermarkFormatter
 import com.lx.simplewatermarkcamera.domain.WeatherSnapshot
 import com.lx.simplewatermarkcamera.domain.WeatherSource
 import org.json.JSONArray
@@ -114,7 +115,7 @@ internal fun showWatermarkEditDialog(
     context: Context,
     currentConfig: WatermarkConfig,
     currentMetadata: CaptureMetadata,
-    onRefreshLocationWeather: (onDone: (place: String?, weather: String?) -> Unit) -> Unit,
+    onRefreshLocationWeather: (onDone: (location: LocationSnapshot?, weather: WeatherSnapshot?) -> Unit) -> Unit,
     onApply: (WatermarkConfig, CaptureMetadata) -> Unit,
 ) {
     val zone = ZoneId.systemDefault()
@@ -179,11 +180,16 @@ internal fun showWatermarkEditDialog(
         setOnClickListener {
             isEnabled = false
             text = "正在获取地点和天气…"
-            onRefreshLocationWeather { newPlace, newWeather ->
+            onRefreshLocationWeather { newLocation, newWeather ->
                 isEnabled = true
                 text = "重新获取当前地点和天气"
-                if (!newPlace.isNullOrBlank()) placeInput.setText(newPlace)
-                if (!newWeather.isNullOrBlank()) weatherInput.setText(newWeather)
+                newLocation?.let { loc ->
+                    WatermarkFormatter.formatLocation(loc)?.takeIf { it.isNotBlank() }?.let(placeInput::setText)
+                    latInput.setText(loc.latitude.takeIf { it != 0.0 }?.toString().orEmpty())
+                    lonInput.setText(loc.longitude.takeIf { it != 0.0 }?.toString().orEmpty())
+                    loc.altitudeMeters?.let { altInput.setText("%.1f".format(it)) }
+                }
+                newWeather?.text?.takeIf { it.isNotBlank() }?.let(weatherInput::setText)
             }
         }
     }

@@ -42,6 +42,8 @@ import com.lx.simplewatermarkcamera.domain.ArrowDirection
 import com.lx.simplewatermarkcamera.domain.ArrowGeometry
 import com.lx.simplewatermarkcamera.domain.ArrowPoint
 import com.lx.simplewatermarkcamera.domain.CaptureMetadata
+import com.lx.simplewatermarkcamera.domain.LocationSnapshot
+import com.lx.simplewatermarkcamera.domain.WeatherSnapshot
 import com.lx.simplewatermarkcamera.domain.StoragePathNormalizer
 import com.lx.simplewatermarkcamera.domain.WatermarkConfig
 import com.lx.simplewatermarkcamera.domain.WatermarkFormatter
@@ -134,8 +136,12 @@ class PhotoEditorActivity : ComponentActivity() {
         sourceUri = foundOriginal ?: chosen
         photo = decodePhoto(sourceUri, 4096) ?: return false
 
-        editConfig = record?.config ?: currentSettings
-        editMetadata = record?.metadata ?: CaptureMetadata(capturedAt = Instant.now())
+        val now = Instant.now()
+        val editStamp = metadataStore.readEditStamp(capturedAt = now)
+        editConfig = editStamp?.second ?: record?.config ?: currentSettings
+        editMetadata = editStamp?.first
+            ?: record?.metadata?.copy(capturedAt = now)
+            ?: CaptureMetadata(capturedAt = now)
         notes.clear()
         notes += EditorNoteSerializer.decode(record?.notesJson)
 
@@ -247,25 +253,28 @@ class PhotoEditorActivity : ComponentActivity() {
         )
     }
 
-    private fun loadStampMetadata(onLoaded: ((String?, String?) -> Unit)? = null) {
-        if (loadingStamp) return
+    private fun loadStampMetadata(onLoaded: ((LocationSnapshot?, WeatherSnapshot?) -> Unit)? = null) {
+        if (loadingStamp) {
+            onLoaded?.invoke(null, null)
+            return
+        }
         loadingStamp = true
         watermarkButton.text = "获取地点天气中…"
         lifecycleScope.launch {
             try {
                 val location = LocationRepository(this@PhotoEditorActivity).currentOrLastKnownLocation(true)
                 val weather = WeatherRepository().currentWeather(location)
-                val updatedLocation = location ?: editMetadata.location
-                val updatedWeather = weather ?: editMetadata.weather
-                editMetadata = editMetadata.copy(
-                    location = updatedLocation,
-                    weather = updatedWeather,
-                )
-                editor.invalidate()
-                val placeText = WatermarkFormatter.formatLocation(updatedLocation)
-                val weatherText = updatedWeather?.text
-                onLoaded?.invoke(placeText, weatherText)
-                if (placeText.isNullOrBlank() && weatherText.isNullOrBlank()) {
+                if (onLoaded != null) {
+                    onLoaded(location, weather)
+                } else {
+                    editMetadata = editMetadata.copy(
+                        location = editMetadata.location ?: location,
+                        weather = editMetadata.weather ?: weather,
+                    )
+                    editor.invalidate()
+                }
+                val placeText = WatermarkFormatter.formatLocation(location)
+                if (placeText.isNullOrBlank() && weather?.text.isNullOrBlank()) {
                     Toast.makeText(
                         this@PhotoEditorActivity,
                         "地点或天气未获取，可在“编辑水印”里手动输入或检查网络定位",
@@ -290,11 +299,12 @@ class PhotoEditorActivity : ComponentActivity() {
             currentConfig = editConfig,
             currentMetadata = editMetadata,
             onRefreshLocationWeather = { done ->
-                loadStampMetadata { place, weather -> done(place, weather) }
+                loadStampMetadata { location, weather -> done(location, weather) }
             },
             onApply = { newConfig, newMetadata ->
                 editConfig = newConfig
                 editMetadata = newMetadata
+                metadataStore.saveEditStamp(newMetadata, newConfig)
                 stamp = true
                 updateWatermarkButton()
                 editor.invalidate()
@@ -696,6 +706,7 @@ class PhotoEditorActivity : ComponentActivity() {
             setEditingEnabled(editRoot, true)
             saveButton.text = "保存"
             if (failed.isEmpty()) {
+                if (stamp) metadataStore.saveEditStamp(editMetadata, editConfig)
                 val hint = if (overwriteCurrent) "已更新当前照片，原图已保留" else "已保存 ${sources.size} 张新照片，原图已保留"
                 Toast.makeText(this@PhotoEditorActivity, hint, Toast.LENGTH_LONG).show()
                 setResult(RESULT_OK)
