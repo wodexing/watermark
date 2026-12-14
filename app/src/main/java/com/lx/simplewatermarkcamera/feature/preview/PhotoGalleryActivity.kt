@@ -309,8 +309,24 @@ private fun Gallery(
                 Button(onClick = { previewIndex = null }, modifier = Modifier.weight(1f).padding(4.dp)) {
                     Text("返回照片列表")
                 }
-                Button(onClick = { onEdit(uri) }, modifier = Modifier.weight(1f).padding(4.dp)) {
-                    Text(if (picking) "选择这张照片" else "编辑这张照片")
+                val pickSelected = picking && selected.isNotEmpty()
+                Button(
+                    onClick = {
+                        if (pickSelected) {
+                            onBatch(filteredImages.filter { it in selected }.ifEmpty { images.filter { it in selected } })
+                        } else {
+                            onEdit(uri)
+                        }
+                    },
+                    modifier = Modifier.weight(1f).padding(4.dp),
+                ) {
+                    Text(
+                        when {
+                            pickSelected -> "上传已勾选（${selected.size}张）"
+                            picking -> "上传这张照片"
+                            else -> "编辑这张照片"
+                        }
+                    )
                 }
             }
         }
