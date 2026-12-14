@@ -38,6 +38,9 @@ import com.lx.simplewatermarkcamera.data.SettingsRepository
 import com.lx.simplewatermarkcamera.data.WatermarkRenderer
 import com.lx.simplewatermarkcamera.data.WeatherRepository
 import com.lx.simplewatermarkcamera.data.editedTarget
+import com.lx.simplewatermarkcamera.domain.ArrowDirection
+import com.lx.simplewatermarkcamera.domain.ArrowGeometry
+import com.lx.simplewatermarkcamera.domain.ArrowPoint
 import com.lx.simplewatermarkcamera.domain.CaptureMetadata
 import com.lx.simplewatermarkcamera.domain.StoragePathNormalizer
 import com.lx.simplewatermarkcamera.domain.WatermarkConfig
@@ -54,7 +57,7 @@ import kotlin.math.hypot
 import kotlin.math.min
 
 class PhotoEditorActivity : ComponentActivity() {
-    private enum class Gesture { None, Move, Tip, Delete, Reverse, ResizeRotate }
+    private enum class Gesture { None, Move, Tip, Delete, CycleTip, ResizeRotate }
 
     private lateinit var editRoot: LinearLayout
     private var textPanel: LinearLayout? = null
@@ -184,7 +187,7 @@ class PhotoEditorActivity : ComponentActivity() {
         root.addView(editor, LinearLayout.LayoutParams(-1, 0, 1f))
 
         fontControls = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
         root.addView(fontControls)
@@ -426,11 +429,30 @@ class PhotoEditorActivity : ComponentActivity() {
         )
     }
 
+    private fun setTip(note: EditorNote, px: Float, py: Float) {
+        val margin = min(photo.width, photo.height) * 0.01f
+        val p = ArrowGeometry.clampToImage(ArrowPoint(px, py), photo.width.toFloat(), photo.height.toFloat(), margin)
+        note.tipX = p.x / photo.width
+        note.tipY = p.y / photo.height
+    }
+
+    private fun pointArrow(note: EditorNote, direction: ArrowDirection) {
+        val unit = EditorNoteRenderer.unitOf(note, photo.width, photo.height)
+        val tip = ArrowGeometry.tipForDirection(
+            EditorNoteRenderer.textBox(note, photo.width, photo.height),
+            note.tipX * photo.width, note.tipY * photo.height, direction, unit * 2.5f,
+        )
+        setTip(note, tip.x, tip.y)
+        editor.invalidate()
+    }
+
     private fun updateFontControls() {
         fontControls.removeAllViews()
         val note = editor.selectedNote ?: run { fontControls.visibility = View.GONE; return }
         fontControls.visibility = View.VISIBLE
-        fontControls.addView(TextView(this).apply { text = "A"; textSize = 16f; setTextColor(Color.WHITE) })
+        val sizeRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        fontControls.addView(sizeRow)
+        sizeRow.addView(TextView(this).apply { text = "A"; textSize = 16f; setTextColor(Color.WHITE) })
         val slider = SeekBar(this).apply {
             max = 365
             progress = ((note.scale - 0.35f) * 100).toInt().coerceIn(0, 365)
@@ -443,9 +465,21 @@ class PhotoEditorActivity : ComponentActivity() {
                 override fun onStopTrackingTouch(bar: SeekBar?) = Unit
             })
         }
-        fontControls.addView(slider, LinearLayout.LayoutParams(0, -2, 1f))
-        fontControls.addView(TextView(this).apply { text = "A"; textSize = 24f; setTextColor(Color.WHITE) })
-        fontControls.addView(button("粗体") { note.bold = !note.bold; editor.invalidate() })
+        sizeRow.addView(slider, LinearLayout.LayoutParams(0, -2, 1f))
+        sizeRow.addView(TextView(this).apply { text = "A"; textSize = 24f; setTextColor(Color.WHITE) })
+        sizeRow.addView(button("粗体") { note.bold = !note.bold; editor.invalidate() })
+        if (note.style != EditorNoteStyle.Arrow) return
+        val directionRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        directionRow.addView(TextView(this).apply {
+            text = "箭头"; setTextColor(Color.WHITE); setPadding(dp(12), 0, dp(4), 0)
+        })
+        listOf(
+            ArrowDirection.Left to "← 左", ArrowDirection.Up to "↑ 上",
+            ArrowDirection.Down to "↓ 下", ArrowDirection.Right to "→ 右",
+        ).forEach { (direction, label) ->
+            directionRow.addView(button(label) { pointArrow(note, direction) }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        fontControls.addView(directionRow)
     }
 
     private fun decodePhoto(uri: Uri, maxEdge: Int): Bitmap? {
@@ -524,9 +558,7 @@ class PhotoEditorActivity : ComponentActivity() {
                             EditorNoteRenderer.selectionBounds(it, photo.width, photo.height).contains(px, py)
                         }
                         gesture = selectedNote?.let { note ->
-                            val nearTip = note.style == EditorNoteStyle.Arrow &&
-                                distance(note.tipX, note.tipY, x, y) < 0.006f
-                            if (nearTip) Gesture.Tip else Gesture.Move
+                            if (isNearTip(note, px, py)) Gesture.Tip else Gesture.Move
                         } ?: Gesture.None
                     }
                     selectedNote?.let { note ->
@@ -544,7 +576,7 @@ class PhotoEditorActivity : ComponentActivity() {
                     if (hypot(event.x - downX, event.y - downY) > ViewConfiguration.get(context).scaledTouchSlop) moved = true
                     if (!moved) return true
                     when (gesture) {
-                        Gesture.Tip -> { it.tipX = x; it.tipY = y }
+                        Gesture.Tip -> setTip(it, px, py)
                         Gesture.ResizeRotate -> {
                             val dx = px - it.x * photo.width
                             val dy = py - it.y * photo.height
@@ -553,7 +585,8 @@ class PhotoEditorActivity : ComponentActivity() {
                         }
                         Gesture.Move -> {
                             val dx = x - it.x; val dy = y - it.y
-                            it.x = x; it.y = y; it.tipX += dx; it.tipY += dy
+                            it.x = x; it.y = y
+                            setTip(it, (it.tipX + dx) * photo.width, (it.tipY + dy) * photo.height)
                         }
                         else -> Unit
                     }
@@ -563,9 +596,13 @@ class PhotoEditorActivity : ComponentActivity() {
                     val tapped = selectedNote?.takeIf { !moved && gesture == Gesture.Move }
                     when (gesture) {
                         Gesture.Delete -> selectedNote?.let { notes.remove(it); selectedNote = null }
-                        Gesture.Reverse -> selectedNote?.let {
-                            it.arrowReversed = !it.arrowReversed
-                            it.tipX = (2f * it.x - it.tipX).coerceIn(0f, 1f)
+                        Gesture.CycleTip -> selectedNote?.let { note ->
+                            val unit = EditorNoteRenderer.unitOf(note, photo.width, photo.height)
+                            val next = ArrowGeometry.rotateTipClockwise(
+                                EditorNoteRenderer.textBox(note, photo.width, photo.height),
+                                note.tipX * photo.width, note.tipY * photo.height, unit * 2.5f,
+                            )
+                            setTip(note, next.x, next.y)
                         }
                         else -> Unit
                     }
@@ -581,20 +618,23 @@ class PhotoEditorActivity : ComponentActivity() {
 
         private fun handleGesture(px: Float, py: Float): Gesture {
             val note = selectedNote ?: return Gesture.None
-            val rect = EditorNoteRenderer.selectionBounds(note, photo.width, photo.height)
-            val r = min(photo.width, photo.height) * 0.05f
+            val rect = EditorNoteRenderer.textBounds(note, photo.width, photo.height)
+            val r = handleRadius()
             fun near(cx: Float, cy: Float) = hypot(px - cx, py - cy) <= r
             return when {
+                isNearTip(note, px, py) -> Gesture.Tip
                 near(rect.left, rect.top) -> Gesture.Delete
-                note.style == EditorNoteStyle.Arrow && near(rect.right, rect.top) -> Gesture.Reverse
+                note.style == EditorNoteStyle.Arrow && near(rect.right, rect.top) -> Gesture.CycleTip
                 near(rect.right, rect.bottom) -> Gesture.ResizeRotate
                 else -> Gesture.None
             }
         }
 
-        private fun distance(ax: Float, ay: Float, bx: Float, by: Float): Float {
-            val dx = ax - bx; val dy = ay - by; return dx * dx + dy * dy
-        }
+        private fun handleRadius() = min(photo.width, photo.height) * 0.05f
+
+        private fun isNearTip(note: EditorNote, px: Float, py: Float): Boolean =
+            note.style == EditorNoteStyle.Arrow &&
+                hypot(px - note.tipX * photo.width, py - note.tipY * photo.height) <= handleRadius()
     }
 
     private fun drawDecorations(canvas: Canvas, imageWidth: Int, imageHeight: Int) {

@@ -205,3 +205,11 @@ v14 将新拍原图、水印图及编辑结果改为 files/photos 私有文件�
 - `PhotoEditMetadataStore` 升级为完整 `PhotoEditRecord` 存储（向后兼容旧版 JSON），持久保留 `photoId`、`originalUri`、`originalFileName`、完整 `CaptureMetadata`、`WatermarkConfig`、`stampEnabled` 及标注数组 `notesJson`。
 - `PhotoStorageRepository` 为拍照与编辑产物写入 EXIF `TAG_IMAGE_UNIQUE_ID`（`SWC:<photoId>`），新增 `overwriteStream` 支持安全原地覆盖，并扩展 `findOriginal` 跨所有持久化 SAF 授权目录、私有目录、MediaStore 及 Android Photo Picker `_ID` 映射检索原图。
 - `WatermarkRenderer` 开放 `drawOverlay`（顺带修复 `showWeather=false` 时时间块仍画天气的细节），`PhotoEditorActivity` + `WatermarkStampDialog` 直接使用真实水印引擎预览与导出，支持去水印、恢复水印、全字段重新编辑水印，以及“覆盖当前照片 / 另存为新照片”保存且保留原图；保存后清理 Coil 缓存并更新列表刷新。
+
+## 2026-12-13 v18：标注箭头上下左右任意方向
+
+- 新增 `domain/ArrowGeometry`（纯 Kotlin，无 Android 依赖）：根据箭头端点相对文字框的位置，自动从朝向端点的那条边（左/右/上/下）引出箭头，偏离较大时先沿该边方向引出一小段再折向端点；文字旋转后按旋转后的文字框计算起点，端点保持在图片绝对位置。
+- `EditorNoteRenderer`：箭头改为路径绘制，实心三角箭头带白色描边；文字不再为下划线上移；选中框只框文字，端点单独显示蓝色可拖拽圆点，修复端点在文字上方或右侧时选不中、拖不动的问题。
+- `PhotoEditorActivity`：端点命中优先于其他手柄；右上角手柄由“左右镜像”改为“顺时针转 90°”，连点可在右→下→左→上之间循环；选中标注时新增“← 左 / ↑ 上 / ↓ 下 / → 右”一键朝向按钮；拖动端点和移动标注时端点限制在图片内。
+- 新增 `ArrowGeometryTest`。本次环境无 Android SDK，未执行 Gradle 编译与单测，需本地 `./gradlew testDebugUnitTest assembleDebug` 验证并真机验收。
+- 无新增依赖。

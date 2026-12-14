@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.text.InputType
 import android.view.ViewGroup
@@ -16,6 +17,8 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.ArrayAdapter
 import android.widget.TextView
+import com.lx.simplewatermarkcamera.domain.ArrowGeometry
+import com.lx.simplewatermarkcamera.domain.ArrowTextBox
 import com.lx.simplewatermarkcamera.domain.CaptureMetadata
 import com.lx.simplewatermarkcamera.domain.FontSizeLevel
 import com.lx.simplewatermarkcamera.domain.HeadingSnapshot
@@ -32,7 +35,6 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -302,21 +304,51 @@ private fun parseHeading(raw: String, fallback: HeadingSnapshot?): HeadingSnapsh
 }
 
 internal object EditorNoteRenderer {
-    fun selectionBounds(note: EditorNote, imageWidth: Int, imageHeight: Int): RectF {
+    private data class TextMetrics(val unit: Float, val width: Float, val height: Float)
+
+    private fun metrics(note: EditorNote, imageWidth: Int, imageHeight: Int): TextMetrics {
         val unit = min(imageWidth, imageHeight) * 48f / 1080f * note.scale
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = unit }
-        val width = note.text.split('\n').maxOfOrNull(paint::measureText) ?: unit
-        val height = note.text.split('\n').size * paint.fontSpacing
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = unit; isFakeBoldText = note.bold }
+        val lines = note.text.split('\n')
+        val width = lines.maxOfOrNull(paint::measureText)?.coerceAtLeast(unit) ?: unit
+        return TextMetrics(unit, width, lines.size * paint.fontSpacing)
+    }
+
+    fun textBox(note: EditorNote, imageWidth: Int, imageHeight: Int): ArrowTextBox {
+        val m = metrics(note, imageWidth, imageHeight)
+        return ArrowTextBox(
+            centerX = note.x * imageWidth,
+            centerY = note.y * imageHeight,
+            halfWidth = m.width / 2f,
+            halfHeight = m.height / 2f,
+            rotationDegrees = note.rotation,
+        )
+    }
+
+    fun unitOf(note: EditorNote, imageWidth: Int, imageHeight: Int): Float =
+        min(imageWidth, imageHeight) * 48f / 1080f * note.scale
+
+    fun textBounds(note: EditorNote, imageWidth: Int, imageHeight: Int): RectF {
+        val m = metrics(note, imageWidth, imageHeight)
         val x = note.x * imageWidth
         val y = note.y * imageHeight
-        val padding = unit * 0.65f
-        val left = if (note.style == EditorNoteStyle.Arrow) minOf(x - width / 2f, note.tipX * imageWidth) else x - width / 2f
-        val bottom = if (note.style == EditorNoteStyle.Arrow) maxOf(y + height / 2f, note.tipY * imageHeight) else y + height / 2f
-        return RectF(left - padding, y - height / 2f - padding, x + width / 2f + padding, bottom + padding)
+        val padding = m.unit * 0.65f
+        return RectF(x - m.width / 2f - padding, y - m.height / 2f - padding, x + m.width / 2f + padding, y + m.height / 2f + padding)
+    }
+
+    fun selectionBounds(note: EditorNote, imageWidth: Int, imageHeight: Int): RectF {
+        val rect = textBounds(note, imageWidth, imageHeight)
+        if (note.style == EditorNoteStyle.Arrow) {
+            val pad = unitOf(note, imageWidth, imageHeight) * 0.65f
+            val tx = note.tipX * imageWidth
+            val ty = note.tipY * imageHeight
+            rect.union(tx - pad, ty - pad, tx + pad, ty + pad)
+        }
+        return rect
     }
 
     fun drawSelection(canvas: Canvas, note: EditorNote, imageWidth: Int, imageHeight: Int) {
-        val rect = selectionBounds(note, imageWidth, imageHeight)
+        val rect = textBounds(note, imageWidth, imageHeight)
         val shortEdge = min(imageWidth, imageHeight).toFloat()
         val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = shortEdge * 0.002f
@@ -328,18 +360,32 @@ internal object EditorNoteRenderer {
             color = Color.BLACK; textSize = radius * 1.2f; textAlign = Paint.Align.CENTER; isFakeBoldText = true
         }
         val handles = mutableListOf(Triple(rect.left, rect.top, "×"), Triple(rect.right, rect.bottom, "⤢"))
-        if (note.style == EditorNoteStyle.Arrow) handles += Triple(rect.right, rect.top, "↔")
+        if (note.style == EditorNoteStyle.Arrow) handles += Triple(rect.right, rect.top, "↻")
         handles.forEach { (x, y, icon) ->
             canvas.drawCircle(x, y, radius, fill)
             canvas.drawText(icon, x, y - (symbol.ascent() + symbol.descent()) / 2f, symbol)
         }
+        if (note.style == EditorNoteStyle.Arrow) {
+            val tx = note.tipX * imageWidth
+            val ty = note.tipY * imageHeight
+            val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(0, 147, 255); style = Paint.Style.STROKE; strokeWidth = shortEdge * 0.005f
+            }
+            canvas.drawCircle(tx, ty, radius * 0.85f, ring)
+            canvas.drawCircle(tx, ty, radius * 0.85f, border)
+        }
     }
 
     fun drawNote(canvas: Canvas, imageWidth: Int, imageHeight: Int, note: EditorNote) {
-        val unit = min(imageWidth, imageHeight) * 48f / 1080f * note.scale
+        val unit = unitOf(note, imageWidth, imageHeight)
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = note.textColor; textSize = unit; isFakeBoldText = note.bold; textAlign = Paint.Align.CENTER
         }
+        val outline = Paint(fill).apply {
+            color = note.outlineColor; style = Paint.Style.STROKE
+            strokeWidth = unit * 0.1f; strokeJoin = Paint.Join.ROUND
+        }
+        if (note.style == EditorNoteStyle.Arrow) drawArrow(canvas, imageWidth, imageHeight, note, fill, outline)
         val lines = note.text.split('\n')
         val textWidth = lines.maxOfOrNull(fill::measureText) ?: 0f
         val textHeight = lines.size * fill.fontSpacing
@@ -355,12 +401,7 @@ internal object EditorNoteRenderer {
                 unit / 6f, unit / 6f, background,
             )
         }
-        val outline = Paint(fill).apply {
-            color = note.outlineColor; style = Paint.Style.STROKE
-            strokeWidth = unit * 0.1f; strokeJoin = Paint.Join.ROUND
-        }
-        var baseline = -textHeight / 2f - fill.fontMetrics.ascent -
-            if (note.style == EditorNoteStyle.Arrow) unit * 0.3f else 0f
+        var baseline = -textHeight / 2f - fill.fontMetrics.ascent
         lines.forEach { line ->
             if (note.style == EditorNoteStyle.Outline || note.style == EditorNoteStyle.Arrow) {
                 canvas.drawText(line, 0f, baseline, outline)
@@ -369,28 +410,44 @@ internal object EditorNoteRenderer {
             baseline += fill.fontSpacing
         }
         canvas.restore()
-        if (note.style == EditorNoteStyle.Arrow) {
-            canvas.save()
-            canvas.rotate(note.rotation, note.x * imageWidth, note.y * imageHeight)
-            drawArrow(canvas, imageWidth, imageHeight, note, fill)
-            canvas.restore()
-        }
     }
 
-    private fun drawArrow(canvas: Canvas, imageWidth: Int, imageHeight: Int, note: EditorNote, paint: Paint) {
-        val x = note.x * imageWidth; val y = note.y * imageHeight
-        val tx = note.tipX * imageWidth; val ty = note.tipY * imageHeight
-        val line = Paint(paint).apply {
-            style = Paint.Style.STROKE; strokeWidth = paint.textSize * 0.14f; strokeCap = Paint.Cap.ROUND
+    private fun drawArrow(canvas: Canvas, imageWidth: Int, imageHeight: Int, note: EditorNote, fill: Paint, outline: Paint) {
+        val unit = fill.textSize
+        val layout = ArrowGeometry.layout(
+            box = textBox(note, imageWidth, imageHeight),
+            tipX = note.tipX * imageWidth,
+            tipY = note.tipY * imageHeight,
+            gap = unit * 0.3f,
+            lead = unit * 1.2f,
+        )
+        val headLength = unit * 0.6f
+        val path = Path().apply {
+            moveTo(layout.anchor.x, layout.anchor.y)
+            layout.elbow?.let { lineTo(it.x, it.y) }
+            val a = layout.headAngleRadians
+            lineTo(layout.tip.x - headLength * 0.6f * cos(a), layout.tip.y - headLength * 0.6f * sin(a))
         }
-        val startY = y + note.text.split('\n').size * paint.fontSpacing / 2f + paint.textSize * 0.25f
-        val direction = if (tx < x) -1f else 1f
-        val elbowX = x + direction * maxOf(paint.textSize * 1.7f, kotlin.math.abs(tx - x) * 0.65f)
-        canvas.drawLine(x, startY, elbowX, startY, line)
-        canvas.drawLine(elbowX, startY, tx, ty, line)
-        val angle = atan2(ty - startY, tx - elbowX)
-        val head = paint.textSize * 0.5f
-        canvas.drawLine(tx, ty, tx - head * cos(angle - 0.49f), ty - head * sin(angle - 0.49f), line)
-        canvas.drawLine(tx, ty, tx - head * cos(angle + 0.49f), ty - head * sin(angle + 0.49f), line)
+        val head = Path().apply {
+            val a = layout.headAngleRadians
+            moveTo(layout.tip.x, layout.tip.y)
+            lineTo(layout.tip.x - headLength * cos(a - 0.45f), layout.tip.y - headLength * sin(a - 0.45f))
+            lineTo(layout.tip.x - headLength * cos(a + 0.45f), layout.tip.y - headLength * sin(a + 0.45f))
+            close()
+        }
+        val lineWidth = unit * 0.14f
+        val halo = Paint(outline).apply {
+            style = Paint.Style.STROKE; strokeWidth = lineWidth + unit * 0.1f
+            strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        val haloFill = Paint(outline).apply { style = Paint.Style.FILL_AND_STROKE; strokeWidth = unit * 0.1f }
+        val line = Paint(fill).apply {
+            style = Paint.Style.STROKE; strokeWidth = lineWidth; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        }
+        val headFill = Paint(fill).apply { style = Paint.Style.FILL }
+        canvas.drawPath(path, halo)
+        canvas.drawPath(head, haloFill)
+        canvas.drawPath(path, line)
+        canvas.drawPath(head, headFill)
     }
 }
