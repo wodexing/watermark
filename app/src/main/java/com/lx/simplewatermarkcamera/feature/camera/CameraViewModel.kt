@@ -14,6 +14,7 @@ import com.lx.simplewatermarkcamera.core.runOperation
 import com.lx.simplewatermarkcamera.data.LocationRepository
 import com.lx.simplewatermarkcamera.data.LogoStore
 import com.lx.simplewatermarkcamera.data.PhotoEditMetadataStore
+import com.lx.simplewatermarkcamera.data.PhotoEditRecord
 import com.lx.simplewatermarkcamera.data.PhotoStorageRepository
 import com.lx.simplewatermarkcamera.data.SavedPhotoResult
 import com.lx.simplewatermarkcamera.data.SettingsRepository
@@ -279,13 +280,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     ): SavedPhotoResult = coroutineScope {
         val metadata = resolveMetadataForCapture(config, capturedAt, heading)
         val locationForExif = if (config.writeGpsExif) metadata.location else null
+        val photoId = java.util.UUID.randomUUID().toString()
+        val originalName = PhotoFileNameGenerator.generate(capturedAt, "ORIGINAL")
         val originalDeferred = if (config.saveOriginal) {
             async {
                 storageRepository.saveFileCopy(
                     source = source,
-                    fileName = PhotoFileNameGenerator.generate(capturedAt, "ORIGINAL"),
+                    fileName = originalName,
                     target = config.originalTarget(),
                     locationForExif = locationForExif,
+                    photoId = photoId,
                 )
             }
         } else null
@@ -294,12 +298,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             fileName = PhotoFileNameGenerator.generate(capturedAt, "WM"),
             target = config.watermarkedTarget(),
             locationForExif = locationForExif,
+            photoId = photoId,
         ) { output ->
             renderer.renderToStream(source, config, metadata, output)
         }
         val originalOutcome = originalDeferred?.await()
-        editMetadataStore.save(watermarkedOutcome.uri, metadata, originalOutcome?.uri)
-        originalOutcome?.let { editMetadataStore.save(it.uri, metadata, it.uri) }
+        val record = PhotoEditRecord(
+            photoId = photoId,
+            capturedAt = capturedAt,
+            originalUri = originalOutcome?.uri?.toString(),
+            originalFileName = originalOutcome?.let { originalName },
+            metadata = metadata,
+            config = config,
+            stampEnabled = true,
+        )
+        editMetadataStore.saveRecord(watermarkedOutcome.uri, record)
+        originalOutcome?.let { editMetadataStore.saveRecord(it.uri, record) }
 
         SavedPhotoResult(
             watermarkedUri = watermarkedOutcome.uri,

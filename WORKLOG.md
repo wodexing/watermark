@@ -199,3 +199,9 @@ v14 将新拍原图、水印图及编辑结果改为 files/photos 私有文件�
 
 - `PhotoStorageRepository` 新增 `listWatermarkedPathPhotos(config)`（配合 `PrivatePhotoStore.listFoldersWithTimestamp` 与 `StoragePathNormalizer.isOriginalPhotoName`），仅扫描当前生效的带水印图片路径（`AppPrivate` 下的 `Watermarked`/`Edited`、`PublicGallery` 下的带水印子目录或 `CustomFolder` 下的带水印目录），即使两类路径指向同一文件夹也自动剔除 `_ORIGINAL` 原图。
 - `PhotoGalleryActivity` 在扫码上传模式（`pick_for_upload = true`）下默认仅显示有水印图片路径，并在顶部提供“全部图片（显示无水印原图及其他路径图片）”复选框；勾选后才加载其他路径及系统相册入口，取消勾选时自动清理非当前可见列表中的已勾选 URI。
+
+## 2026-12-13 v17：无损去水印与全字段水印二次编辑
+
+- `PhotoEditMetadataStore` 升级为完整 `PhotoEditRecord` 存储（向后兼容旧版 JSON），持久保留 `photoId`、`originalUri`、`originalFileName`、完整 `CaptureMetadata`、`WatermarkConfig`、`stampEnabled` 及标注数组 `notesJson`。
+- `PhotoStorageRepository` 为拍照与编辑产物写入 EXIF `TAG_IMAGE_UNIQUE_ID`（`SWC:<photoId>`），新增 `overwriteStream` 支持安全原地覆盖，并扩展 `findOriginal` 跨所有持久化 SAF 授权目录、私有目录、MediaStore 及 Android Photo Picker `_ID` 映射检索原图。
+- `WatermarkRenderer` 开放 `drawOverlay`（顺带修复 `showWeather=false` 时时间块仍画天气的细节），`PhotoEditorActivity` + `WatermarkStampDialog` 直接使用真实水印引擎预览与导出，支持去水印、恢复水印、全字段重新编辑水印，以及“覆盖当前照片 / 另存为新照片”保存且保留原图；保存后清理 Coil 缓存并更新列表刷新。

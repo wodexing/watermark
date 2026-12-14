@@ -41,6 +41,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.lx.simplewatermarkcamera.data.PhotoStorageRepository
 import com.lx.simplewatermarkcamera.data.SettingsRepository
 import com.lx.simplewatermarkcamera.data.watermarkedTarget
@@ -57,6 +59,7 @@ private enum class GalleryFilter(val label: String) {
 
 class PhotoGalleryActivity : ComponentActivity() {
     private var images by mutableStateOf<List<Uri>>(emptyList())
+    private var loadVersion by mutableStateOf(0)
     private var watermarkedPathLabel by mutableStateOf("")
     private var showAllUploadPaths by mutableStateOf(false)
     private val isPickingForUpload: Boolean
@@ -73,6 +76,7 @@ class PhotoGalleryActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     Gallery(
                         images = images,
+                        loadVersion = loadVersion,
                         picking = isPickingForUpload,
                         watermarkedPathLabel = watermarkedPathLabel,
                         showAllUploadPaths = showAllUploadPaths,
@@ -111,6 +115,7 @@ class PhotoGalleryActivity : ComponentActivity() {
             }
             watermarkedPathLabel = loaded.first
             images = loaded.second
+            loadVersion++
         }
     }
 
@@ -140,6 +145,7 @@ class PhotoGalleryActivity : ComponentActivity() {
 @Composable
 private fun Gallery(
     images: List<Uri>,
+    loadVersion: Int,
     picking: Boolean,
     watermarkedPathLabel: String,
     showAllUploadPaths: Boolean,
@@ -235,11 +241,18 @@ private fun Gallery(
                     )
                 }
             } else {
+                val context = androidx.compose.ui.platform.LocalContext.current
                 LazyVerticalGrid(columns = GridCells.Fixed(3)) {
                     items(filteredImages, key = { it.toString() }) { uri ->
                         Box(Modifier.size(120.dp)) {
                             AsyncImage(
-                                model = uri,
+                                model = remember(uri, loadVersion) {
+                                    ImageRequest.Builder(context)
+                                        .data(uri)
+                                        .memoryCacheKey("${uri}#${loadVersion}")
+                                        .diskCachePolicy(CachePolicy.DISABLED)
+                                        .build()
+                                },
                                 contentDescription = "预览照片",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize().clickable {
@@ -263,14 +276,22 @@ private fun Gallery(
                 pageCount = { filteredImages.size },
             )
             val uri = filteredImages[pagerState.currentPage]
+            val context = androidx.compose.ui.platform.LocalContext.current
             Text(
                 "${pagerState.currentPage + 1} / ${filteredImages.size} · 左右滑动切换照片",
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+                    val pageUri = filteredImages[page]
                     AsyncImage(
-                        model = filteredImages[page],
+                        model = remember(pageUri, loadVersion) {
+                            ImageRequest.Builder(context)
+                                .data(pageUri)
+                                .memoryCacheKey("${pageUri}#${loadVersion}")
+                                .diskCachePolicy(CachePolicy.DISABLED)
+                                .build()
+                        },
                         contentDescription = "照片预览",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),

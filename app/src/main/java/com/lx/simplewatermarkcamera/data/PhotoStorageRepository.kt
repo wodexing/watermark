@@ -83,14 +83,15 @@ class PhotoStorageRepository(private val context: Context) {
         fileName: String,
         subFolder: String,
         locationForExif: LocationSnapshot? = null,
-    ): Uri = saveToPrivate(fileName, subFolder, locationForExif) { it.write(bytes) }
+    ): Uri = saveToPrivate(fileName, subFolder, locationForExif, null) { it.write(bytes) }
 
     fun saveFileCopy(
         source: File,
         fileName: String,
         target: StorageTarget,
         locationForExif: LocationSnapshot? = null,
-    ): SaveOutcome = saveStream(fileName, target, locationForExif) { output ->
+        photoId: String? = null,
+    ): SaveOutcome = saveStream(fileName, target, locationForExif, photoId) { output ->
         source.inputStream().buffered(IO_BUFFER_SIZE).use { input ->
             input.copyTo(output, IO_BUFFER_SIZE)
         }
@@ -100,41 +101,85 @@ class PhotoStorageRepository(private val context: Context) {
         fileName: String,
         target: StorageTarget,
         locationForExif: LocationSnapshot? = null,
+        photoId: String? = null,
         write: (OutputStream) -> Unit,
     ): SaveOutcome {
         return when (target.mode) {
             StorageMode.AppPrivate -> SaveOutcome(
-                uri = saveToPrivate(fileName, target.privateFolder, locationForExif, write),
+                uri = saveToPrivate(fileName, target.privateFolder, locationForExif, photoId, write),
                 pathLabel = describePrivate(target.privateFolder),
             )
             StorageMode.PublicGallery -> try {
                 val normalized = normalizedPublicPath(target)
-                val uri = saveToMediaStore(fileName, normalized, locationForExif, write)
+                val uri = saveToMediaStore(fileName, normalized, locationForExif, photoId, write)
                 SaveOutcome(uri = uri, pathLabel = "系统相册 / $normalized")
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
                 SaveOutcome(
-                    uri = saveToPrivate(fileName, target.privateFolder, locationForExif, write),
+                    uri = saveToPrivate(fileName, target.privateFolder, locationForExif, photoId, write),
                     pathLabel = describePrivate(target.privateFolder),
                     fellBackToPrivate = true,
                 )
             }
             StorageMode.CustomFolder -> try {
                 val treeUriString = requireNotNull(target.customTreeUri?.takeIf { it.isNotBlank() })
-                val uri = saveToDocumentTree(fileName, Uri.parse(treeUriString), locationForExif, write)
+                val uri = saveToDocumentTree(fileName, Uri.parse(treeUriString), locationForExif, photoId, write)
                 SaveOutcome(uri = uri, pathLabel = describeCustomTree(treeUriString))
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
                 SaveOutcome(
-                    uri = saveToPrivate(fileName, target.privateFolder, locationForExif, write),
+                    uri = saveToPrivate(fileName, target.privateFolder, locationForExif, photoId, write),
                     pathLabel = describePrivate(target.privateFolder),
                     fellBackToPrivate = true,
                 )
             }
         }
     }
+
+    fun overwriteStream(
+        targetUri: Uri,
+        locationForExif: LocationSnapshot? = null,
+        photoId: String? = null,
+        write: (OutputStream) -> Unit,
+    ): Boolean {
+        val privateFile = runCatching { privateStore.fileFor(targetUri) }.getOrNull()
+        if (privateFile != null && privateFile.parentFile != null) {
+            val pending = File(privateFile.parentFile, "${java.util.UUID.randomUUID()}.pending")
+            return try {
+                pending.outputStream().buffered(IO_BUFFER_SIZE).use(write)
+                if (!pending.renameTo(privateFile)) {
+                    privateFile.outputStream().buffered(IO_BUFFER_SIZE).use { out ->
+                        pending.inputStream().buffered(IO_BUFFER_SIZE).use { it.copyTo(out, IO_BUFFER_SIZE) }
+                    }
+                }
+                writeExifToFile(privateFile, locationForExif, photoId)
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                pending.delete()
+            }
+        }
+        return runCatching {
+            val stream = requireNotNull(context.contentResolver.openOutputStream(targetUri, "wt"))
+            stream.buffered(IO_BUFFER_SIZE).use(write)
+            writeExifToUri(targetUri, locationForExif, photoId)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun readPhotoId(uri: Uri): String? = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val unique = ExifInterface(stream).getAttribute(ExifInterface.TAG_IMAGE_UNIQUE_ID)?.trim()
+            if (unique != null && unique.startsWith(PHOTO_ID_PREFIX)) {
+                unique.removePrefix(PHOTO_ID_PREFIX).takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
 
     fun describeTarget(target: StorageTarget): String = when (target.mode) {
         StorageMode.AppPrivate -> describePrivate(target.privateFolder)
@@ -212,16 +257,39 @@ class PhotoStorageRepository(private val context: Context) {
             .filter { seen.add(it.toString()) }
     }
 
-    fun findOriginal(uri: Uri, config: WatermarkConfig): Uri? {
+    fun findOriginal(uri: Uri, config: WatermarkConfig, record: PhotoEditRecord? = null): Uri? {
+        record?.originalUri
+            ?.let(Uri::parse)
+            ?.takeIf(::isReadableUri)
+            ?.let { return it }
+
         PhotoEditMetadataStore(context).read(uri)?.originalUri
             ?.let(Uri::parse)
             ?.takeIf(::isReadableUri)
             ?.let { return it }
 
-        val displayName = resolveDisplayName(uri) ?: return null
-        val originalName = PrivatePhotoStore.toOriginalName(displayName) ?: return null
+        val displayName = resolveDisplayName(uri)
+        val candidates = buildList {
+            record?.originalFileName?.takeIf { it.isNotBlank() }?.let(::add)
+            displayName?.let(PrivatePhotoStore::toOriginalName)?.let(::add)
+        }.distinct()
+
+        for (originalName in candidates) {
+            findOriginalByFileName(originalName, config)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findOriginalByFileName(originalName: String, config: WatermarkConfig): Uri? {
         privateStore.findByName("Original", originalName)?.let { return it }
-        config.originalCustomTreeUri?.takeIf { it.isNotBlank() }?.let { treeStr ->
+        val treeUris = buildList {
+            config.originalCustomTreeUri?.takeIf { it.isNotBlank() }?.let(::add)
+            config.watermarkedCustomTreeUri?.takeIf { it.isNotBlank() }?.let(::add)
+            context.contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission }
+                .forEach { add(it.uri.toString()) }
+        }.distinct()
+        for (treeStr in treeUris) {
             findInDocumentTree(Uri.parse(treeStr), originalName)?.let { return it }
         }
         return findInMediaStoreByName(originalName)
@@ -231,20 +299,12 @@ class PhotoStorageRepository(private val context: Context) {
         fileName: String,
         folder: String,
         locationForExif: LocationSnapshot?,
+        photoId: String?,
         write: (OutputStream) -> Unit,
     ): Uri = privateStore.save(
         fileName = fileName,
         folder = folder,
-        afterFileSaved = { file ->
-            if (locationForExif != null) {
-                runCatching {
-                    ExifInterface(file.absolutePath).apply {
-                        setGpsInfo(locationForExif)
-                        saveAttributes()
-                    }
-                }
-            }
-        },
+        afterFileSaved = { file -> writeExifToFile(file, locationForExif, photoId) },
         write = write,
     )
 
@@ -252,6 +312,7 @@ class PhotoStorageRepository(private val context: Context) {
         fileName: String,
         relativePath: String,
         locationForExif: LocationSnapshot?,
+        photoId: String?,
         write: (OutputStream) -> Unit,
     ): Uri {
         val resolver = context.contentResolver
@@ -267,7 +328,7 @@ class PhotoStorageRepository(private val context: Context) {
         try {
             val stream = requireNotNull(resolver.openOutputStream(uri)) { "无法写入系统相册文件" }
             stream.buffered(IO_BUFFER_SIZE).use(write)
-            if (locationForExif != null) writeGpsExifToUri(uri, locationForExif)
+            writeExifToUri(uri, locationForExif, photoId)
             val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
             resolver.update(uri, publish, null, null)
             return uri
@@ -281,6 +342,7 @@ class PhotoStorageRepository(private val context: Context) {
         fileName: String,
         treeUri: Uri,
         locationForExif: LocationSnapshot?,
+        photoId: String?,
         write: (OutputStream) -> Unit,
     ): Uri {
         val resolver = context.contentResolver
@@ -294,7 +356,7 @@ class PhotoStorageRepository(private val context: Context) {
         try {
             val stream = requireNotNull(resolver.openOutputStream(docUri, "w")) { "无法写入所选目录" }
             stream.buffered(IO_BUFFER_SIZE).use(write)
-            if (locationForExif != null) writeGpsExifToUri(docUri, locationForExif)
+            writeExifToUri(docUri, locationForExif, photoId)
             return docUri
         } catch (error: Exception) {
             runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
@@ -302,11 +364,28 @@ class PhotoStorageRepository(private val context: Context) {
         }
     }
 
-    private fun writeGpsExifToUri(uri: Uri, location: LocationSnapshot) {
+    private fun writeExifToFile(file: File, location: LocationSnapshot?, photoId: String?) {
+        if (location == null && photoId.isNullOrBlank()) return
+        runCatching {
+            ExifInterface(file.absolutePath).apply {
+                location?.let { setGpsInfo(it) }
+                photoId?.takeIf { it.isNotBlank() }?.let {
+                    setAttribute(ExifInterface.TAG_IMAGE_UNIQUE_ID, "$PHOTO_ID_PREFIX$it")
+                }
+                saveAttributes()
+            }
+        }
+    }
+
+    private fun writeExifToUri(uri: Uri, location: LocationSnapshot?, photoId: String?) {
+        if (location == null && photoId.isNullOrBlank()) return
         runCatching {
             context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 ExifInterface(pfd.fileDescriptor).apply {
-                    setGpsInfo(location)
+                    location?.let { setGpsInfo(it) }
+                    photoId?.takeIf { it.isNotBlank() }?.let {
+                        setAttribute(ExifInterface.TAG_IMAGE_UNIQUE_ID, "$PHOTO_ID_PREFIX$it")
+                    }
                     saveAttributes()
                 }
             }
@@ -412,13 +491,30 @@ class PhotoStorageRepository(private val context: Context) {
         }
     }.getOrNull()
 
-    private fun resolveDisplayName(uri: Uri): String? {
+    fun resolveDisplayName(uri: Uri): String? {
         runCatching { privateStore.fileFor(uri)?.name }.getOrNull()?.let { return it }
-        return runCatching {
+        val direct = runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                 if (it.moveToFirst()) it.getString(0) else null
             }
         }.getOrNull()
+        if (direct != null && StoragePathNormalizer.isOriginalPhotoName(direct)) return direct
+        if (direct != null && PrivatePhotoStore.toOriginalName(direct) != null) return direct
+        val idCandidate = uri.lastPathSegment?.toLongOrNull()
+        if (idCandidate != null) {
+            val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val mediaName = runCatching {
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.Images.Media.DISPLAY_NAME),
+                    "${MediaStore.Images.Media._ID}=?",
+                    arrayOf(idCandidate.toString()),
+                    null,
+                )?.use { if (it.moveToFirst()) it.getString(0) else null }
+            }.getOrNull()
+            if (!mediaName.isNullOrBlank()) return mediaName
+        }
+        return direct
     }
 
     private fun isReadableUri(uri: Uri): Boolean = runCatching {
@@ -454,6 +550,7 @@ class PhotoStorageRepository(private val context: Context) {
 
     companion object {
         private const val IO_BUFFER_SIZE = 64 * 1024
+        private const val PHOTO_ID_PREFIX = "SWC:"
 
         fun ExifInterface.setGpsInfo(location: LocationSnapshot) {
             val lat = location.latitude

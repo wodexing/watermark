@@ -278,6 +278,15 @@ private fun StoragePathsSection(
     SettingSwitch("同时保存无水印原图", config.saveOriginal) { v ->
         onUpdateConfig { it.copy(saveOriginal = v) }
     }
+    Text(
+        if (config.saveOriginal) {
+            "已开启：编辑本软件拍出的照片时，支持随时去除水印或重新编辑水印内容。"
+        } else {
+            "已关闭：将不保存无水印原图，拍出的照片后续无法无损去除或重新编辑水印。"
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = if (config.saveOriginal) Color(0xFFB7C8BF) else Color(0xFFFFB74D),
+    )
 
     if (config.saveOriginal) {
         SingleTargetStorageCard(

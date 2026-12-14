@@ -56,7 +56,7 @@ class WatermarkRenderer(private val context: Context? = null) {
         }
     }
 
-    private fun drawOverlay(
+    fun drawOverlay(
         canvas: Canvas,
         imageWidth: Int,
         imageHeight: Int,
@@ -69,7 +69,7 @@ class WatermarkRenderer(private val context: Context? = null) {
         val alphaInt = (255 * alphaFactor).roundToInt().coerceIn(0, 255)
         val hasLogo = config.showLogo && config.logoSource != LogoSource.None
         val filteredLines = content.lines.filter {
-            !it.text.startsWith("🕒") && !it.label.contains("时间") && !it.label.contains("天气")
+            !it.text.startsWith("🕒") && !it.label.contains("时间") && (!config.showTime || !it.label.contains("天气"))
         }
         val card = WatermarkLayoutCalculator.bottomCard(
             imageWidth = imageWidth,
@@ -136,7 +136,7 @@ class WatermarkRenderer(private val context: Context? = null) {
             y = drawTitleTag(canvas, content.title, textLeft, startY, y, scale, maxAllowedBottom, paints)
         }
         if (config.showTime) {
-            y = drawTimeBlock(canvas, metadata, textLeft, y, scale, maxAllowedBottom, paints)
+            y = drawTimeBlock(canvas, config, metadata, textLeft, y, scale, maxAllowedBottom, paints)
         }
         val maxTextWidth = (card.right.toFloat() - padding - textLeft).coerceAtLeast(1f)
         filteredLines.forEach { line ->
@@ -199,6 +199,7 @@ class WatermarkRenderer(private val context: Context? = null) {
 
     private fun drawTimeBlock(
         canvas: Canvas,
+        config: WatermarkConfig,
         metadata: CaptureMetadata,
         textLeft: Float,
         startBaselineY: Float,
@@ -221,7 +222,7 @@ class WatermarkRenderer(private val context: Context? = null) {
         val dateX = dividerX + 16f * scale
         val dateY1 = dividerTop - paints.dateSub.fontMetrics.ascent
         val dateY2 = dateY1 + paints.dateSub.fontSpacing * 1.05f
-        val weatherText = metadata.weather?.text.orEmpty()
+        val weatherText = if (config.showWeather) metadata.weather?.text.orEmpty() else ""
         canvas.drawText(dateStr, dateX, dateY1.coerceAtMost(maxBottom), paints.dateSub)
         canvas.drawText("$dayOfWeekStr  $weatherText", dateX, dateY2.coerceAtMost(maxBottom), paints.dateSub)
 
