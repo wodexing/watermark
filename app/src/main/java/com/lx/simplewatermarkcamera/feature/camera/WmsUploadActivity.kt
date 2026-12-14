@@ -25,18 +25,25 @@ class WmsUploadActivity : ComponentActivity() {
     private var photos = listOf<Photo>()
     private var completed = 0
     private var busy = false
+    private var maxFiles = 20
+    private var uploadedBefore = 0
+    private var replaceSingle = false
+    private var maxBytes = 20L * 1024 * 1024
+    private fun remaining(): Int = if (replaceSingle) 1 else (maxFiles - uploadedBefore - completed).coerceAtLeast(0)
     private val picker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode != RESULT_OK) return@registerForActivityResult
         val uris = result.data?.getStringArrayListExtra("photo_uris")?.map(Uri::parse).orEmpty()
         runCatching {
-            require(uris.size <= 20 - completed) { "本次最多还能上传 ${20 - completed} 张" }
+            require(uris.size <= remaining()) {
+                if (replaceSingle) "该二维码只能上传 1 张，请只选 1 张" else "该二维码最多还能上传 ${remaining()} 张，请重新选择"
+            }
             photos = uris.map { uri ->
                 contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
                     require(it.moveToFirst()) { "无法读取照片" }
                     Photo(uri, it.getString(0), if (it.isNull(1)) -1 else it.getLong(1))
                 } ?: error("无法读取照片")
             }
-            require(photos.all { it.size in 1..(20L * 1024 * 1024) }) { "请选择单张不超过 20 MB 的照片" }
+            require(photos.all { it.size in 1..maxBytes }) { "请选择单张不超过 ${size(maxBytes)} 的照片" }
             status.text = "已选择 ${photos.size} 张，共 ${size(photos.sumOf { it.size })}，开始上传…"
             upload()
         }.onFailure { photos = emptyList(); send.visibility = android.view.View.GONE; status.text = it.message }
@@ -79,22 +86,37 @@ class WmsUploadActivity : ComponentActivity() {
                     val html = conn.inputStream.bufferedReader().use { it.readText() }
                     csrf = Regex("<meta\\s+name=[\"']csrf-token[\"']\\s+content=[\"']([^\"']+)").find(html)?.groupValues?.get(1)
                         ?: error("无法读取上传凭证，请重新扫码")
+                    readLimits(html)
                 } finally { conn.disconnect() }
                 runOnUiThread {
-                    status.text = "连接成功，请选择照片（最多 20 张，单张 20 MB），选好后自动上传"
-                    choose.isEnabled = true
-                    openPicker()
+                    status.text = when {
+                        replaceSingle -> "连接成功。该二维码为运单图片，只能上传 1 张（再次上传会替换上一张），选好后自动上传"
+                        remaining() <= 0 -> "该二维码已达到 $maxFiles 张上限，请在电脑端获取新二维码"
+                        else -> "连接成功，最多还能上传 ${remaining()} 张，单张不超过 ${size(maxBytes)}，选好后自动上传"
+                    }
+                    choose.isEnabled = remaining() > 0
+                    if (remaining() > 0) openPicker()
                 }
             }.onFailure { runOnUiThread { status.text = it.message } }
         }
     }
 
     private fun openPicker() {
-        if (busy || isFinishing) return
+        if (busy || isFinishing || remaining() <= 0) return
         picker.launch(
             android.content.Intent(this, com.lx.simplewatermarkcamera.feature.preview.PhotoGalleryActivity::class.java)
                 .putExtra("pick_for_upload", true)
+                .putExtra("pick_max", remaining())
         )
+    }
+
+    private fun readLimits(html: String) {
+        fun intOf(pattern: String) = Regex(pattern).find(html)?.groupValues?.get(1)?.toIntOrNull()
+        intOf("const\\s+maxFiles\\s*=\\s*(\\d+)")?.takeIf { it > 0 }?.let { maxFiles = it }
+        intOf("let\\s+uploadedCount\\s*=\\s*(\\d+)")?.let { uploadedBefore = it }
+        replaceSingle = Regex("const\\s+replaceSingle\\s*=\\s*true").containsMatchIn(html)
+        Regex("(?:单个不超过|file\\(s\\),)\\s*([0-9]+(?:\\.[0-9]+)?)\\s*MB").find(html)?.groupValues?.get(1)
+            ?.toDoubleOrNull()?.takeIf { it > 0 }?.let { maxBytes = (it * 1024 * 1024).toLong() }
     }
 
     private fun upload() {
@@ -130,7 +152,7 @@ class WmsUploadActivity : ComponentActivity() {
                 runOnUiThread {
                     status.text = "上传未完成：${error.message}\n剩余 ${photos.size} 张。网络中断时请先在电脑核对，避免重复上传。"
                     busy = false
-                    choose.isEnabled = completed < 20
+                    choose.isEnabled = remaining() > 0
                     send.visibility = if (photos.isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
                 }
             }

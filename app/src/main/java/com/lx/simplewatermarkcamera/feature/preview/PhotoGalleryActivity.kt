@@ -64,6 +64,8 @@ class PhotoGalleryActivity : ComponentActivity() {
     private var showAllUploadPaths by mutableStateOf(false)
     private val isPickingForUpload: Boolean
         get() = intent.getBooleanExtra("pick_for_upload", false)
+    private val pickLimit: Int
+        get() = intent.getIntExtra("pick_max", Int.MAX_VALUE).coerceAtLeast(1)
 
     private val picked = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.size == 1) openEditor(uris.first()) else if (uris.isNotEmpty()) openBatch(uris)
@@ -78,6 +80,7 @@ class PhotoGalleryActivity : ComponentActivity() {
                         images = images,
                         loadVersion = loadVersion,
                         picking = isPickingForUpload,
+                        pickLimit = pickLimit,
                         watermarkedPathLabel = watermarkedPathLabel,
                         showAllUploadPaths = showAllUploadPaths,
                         onToggleShowAllUploadPaths = { checked ->
@@ -147,6 +150,7 @@ private fun Gallery(
     images: List<Uri>,
     loadVersion: Int,
     picking: Boolean,
+    pickLimit: Int,
     watermarkedPathLabel: String,
     showAllUploadPaths: Boolean,
     onToggleShowAllUploadPaths: (Boolean) -> Unit,
@@ -157,6 +161,19 @@ private fun Gallery(
     var filter by remember { mutableStateOf(GalleryFilter.All) }
     var previewIndex by remember { mutableStateOf<Int?>(null) }
     var selected by remember { mutableStateOf<Set<Uri>>(emptySet()) }
+    val toastContext = androidx.compose.ui.platform.LocalContext.current
+    val toggle: (Uri, Boolean) -> Unit = { uri, checked ->
+        selected = when {
+            !checked -> selected - uri
+            !picking -> selected + uri
+            pickLimit == 1 -> setOf(uri)
+            selected.size >= pickLimit -> {
+                android.widget.Toast.makeText(toastContext, "该二维码最多还能上传 $pickLimit 张", android.widget.Toast.LENGTH_SHORT).show()
+                selected
+            }
+            else -> selected + uri
+        }
+    }
 
     val filteredImages = remember(images, filter, picking, showAllUploadPaths) {
         if (picking && !showAllUploadPaths) {
@@ -262,7 +279,7 @@ private fun Gallery(
                             Checkbox(
                                 checked = uri in selected,
                                 onCheckedChange = { checked ->
-                                    selected = if (checked) selected + uri else selected - uri
+                                    toggle(uri, checked)
                                 },
                                 modifier = Modifier.align(Alignment.TopEnd),
                             )
@@ -300,7 +317,7 @@ private fun Gallery(
                 Checkbox(
                     checked = uri in selected,
                     onCheckedChange = { checked ->
-                        selected = if (checked) selected + uri else selected - uri
+                        toggle(uri, checked)
                     },
                     modifier = Modifier.align(Alignment.TopEnd),
                 )
