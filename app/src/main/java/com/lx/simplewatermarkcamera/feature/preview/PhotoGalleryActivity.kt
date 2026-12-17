@@ -21,7 +21,11 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,6 +54,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private enum class TimeFilter(val label: String) {
+    Any("全部时间"),
+    Today("今天"),
+    Week("近7天"),
+    OlderWeek("7天前"),
+    OlderMonth("30天前"),
+}
+
+private const val DAY_MS = 24L * 60 * 60 * 1000
+
+private fun matchesTime(time: Long?, filter: TimeFilter, now: Long): Boolean {
+    if (filter == TimeFilter.Any) return true
+    val t = time ?: return false
+    val startOfToday = java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    return when (filter) {
+        TimeFilter.Any -> true
+        TimeFilter.Today -> t >= startOfToday
+        TimeFilter.Week -> t >= now - 7 * DAY_MS
+        TimeFilter.OlderWeek -> t < now - 7 * DAY_MS
+        TimeFilter.OlderMonth -> t < now - 30 * DAY_MS
+    }
+}
+
 private enum class GalleryFilter(val label: String) {
     All("全部"),
     Watermarked("带水印"),
@@ -59,6 +86,25 @@ private enum class GalleryFilter(val label: String) {
 
 class PhotoGalleryActivity : ComponentActivity() {
     private var images by mutableStateOf<List<Uri>>(emptyList())
+    private var times by mutableStateOf<Map<Uri, Long>>(emptyMap())
+    private var deleting by mutableStateOf(false)
+    private var pendingConsent: List<Uri> = emptyList()
+    private var deletedBeforeConsent = 0
+    private val deleteConsent = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        val remaining = pendingConsent
+        pendingConsent = emptyList()
+        when {
+            result.resultCode != RESULT_OK -> {
+                toast("已删除 $deletedBeforeConsent 张，${remaining.size} 张未获授权，未删除")
+                reloadPhotos()
+            }
+            android.os.Build.VERSION.SDK_INT >= 30 -> {
+                toast("已删除 ${deletedBeforeConsent + remaining.size} 张照片")
+                reloadPhotos()
+            }
+            else -> deletePhotos(remaining, deletedBeforeConsent)
+        }
+    }
     private var loadVersion by mutableStateOf(0)
     private var watermarkedPathLabel by mutableStateOf("")
     private var showAllUploadPaths by mutableStateOf(false)
@@ -90,6 +136,9 @@ class PhotoGalleryActivity : ComponentActivity() {
                         onPick = { picked.launch("image/*") },
                         onEdit = ::openEditor,
                         onBatch = ::openBatch,
+                        times = times,
+                        deleting = deleting,
+                        onDelete = { deletePhotos(it) },
                     )
                 }
             }
@@ -110,17 +159,46 @@ class PhotoGalleryActivity : ComponentActivity() {
                 val repo = PhotoStorageRepository(this@PhotoGalleryActivity)
                 val label = repo.describeTarget(config.watermarkedTarget())
                 val list = if (includeAllPaths) {
-                    repo.listAllPhotos(config)
+                    repo.listAllPhotoEntries(config)
                 } else {
-                    repo.listWatermarkedPathPhotos(config)
+                    repo.listWatermarkedPathPhotoEntries(config)
                 }
                 label to list
             }
             watermarkedPathLabel = loaded.first
-            images = loaded.second
+            images = loaded.second.map { it.first }
+            times = loaded.second.toMap()
             loadVersion++
         }
     }
+
+    private fun deletePhotos(uris: List<Uri>, alreadyDeleted: Int = 0) {
+        if (uris.isEmpty() || deleting) return
+        deleting = true
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) { PhotoStorageRepository(this@PhotoGalleryActivity).deletePhotos(uris) }
+            deleting = false
+            val deleted = alreadyDeleted + outcome.deleted
+            if (outcome.needsConsent.isNotEmpty() && requestDeleteConsent(outcome.needsConsent, outcome.consentIntent, deleted)) return@launch
+            val failedText = if (outcome.failed > 0) "，${outcome.failed} 张删除失败" else ""
+            toast("已删除 $deleted 张照片$failedText")
+            reloadPhotos()
+        }
+    }
+
+    private fun requestDeleteConsent(uris: List<Uri>, recoverable: android.app.PendingIntent?, deleted: Int): Boolean {
+        val sender = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.provider.MediaStore.createDeleteRequest(contentResolver, uris).intentSender
+        } else {
+            recoverable?.intentSender
+        } ?: return false
+        pendingConsent = uris
+        deletedBeforeConsent = deleted
+        deleteConsent.launch(androidx.activity.result.IntentSenderRequest.Builder(sender).build())
+        return true
+    }
+
+    private fun toast(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
 
     private fun openEditor(uri: Uri) {
         if (isPickingForUpload) {
@@ -157,8 +235,13 @@ private fun Gallery(
     onPick: () -> Unit,
     onEdit: (Uri) -> Unit,
     onBatch: (List<Uri>) -> Unit,
+    times: Map<Uri, Long>,
+    deleting: Boolean,
+    onDelete: (List<Uri>) -> Unit,
 ) {
     var filter by remember { mutableStateOf(GalleryFilter.All) }
+    var timeFilter by remember { mutableStateOf(TimeFilter.Any) }
+    var confirmDelete by remember { mutableStateOf<List<Uri>?>(null) }
     var previewIndex by remember { mutableStateOf<Int?>(null) }
     var selected by remember { mutableStateOf<Set<Uri>>(emptySet()) }
     val toastContext = androidx.compose.ui.platform.LocalContext.current
@@ -175,12 +258,25 @@ private fun Gallery(
         }
     }
 
-    val filteredImages = remember(images, filter, picking, showAllUploadPaths) {
+    val filteredImages = remember(images, times, filter, timeFilter, picking, showAllUploadPaths) {
         if (picking && !showAllUploadPaths) {
             images
         } else {
-            images.filter { matchesFilter(it, filter) }
+            val now = System.currentTimeMillis()
+            images.filter { matchesFilter(it, filter) && matchesTime(times[it], timeFilter, now) }
         }
+    }
+
+    confirmDelete?.let { targets ->
+        DeleteConfirmDialog(
+            targets = targets,
+            onConfirm = {
+                confirmDelete = null
+                selected = selected - targets.toSet()
+                onDelete(targets)
+            },
+            onDismiss = { confirmDelete = null },
+        )
     }
 
     LaunchedEffect(images) {
@@ -218,15 +314,47 @@ private fun Gallery(
                     previewIndex = null
                 },
             )
+            ChipRow(
+                items = TimeFilter.entries,
+                current = timeFilter,
+                label = { it.label },
+                onSelect = {
+                    timeFilter = it
+                    previewIndex = null
+                },
+            )
+        }
+
+        if (!picking && previewIndex == null && filteredImages.isNotEmpty()) {
+            val allSelected = filteredImages.all { it in selected }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(onClick = {
+                    selected = if (allSelected) selected - filteredImages.toSet() else selected + filteredImages
+                }) {
+                    Text(if (allSelected) "取消全选" else "全选当前（${filteredImages.size}张）")
+                }
+                if (deleting) Text("正在删除…", color = Color(0xFFB7C8BF))
+            }
         }
 
         if (selected.isNotEmpty()) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Button(onClick = { onBatch(filteredImages.filter { it in selected }.ifEmpty { images.filter { it in selected } }) }) {
                     Text(if (picking) "确认上传（${selected.size}张）" else "批量加水印（${selected.size}张）")
+                }
+                if (!picking) {
+                    Button(
+                        onClick = { confirmDelete = images.filter { it in selected } },
+                        enabled = !deleting,
+                        colors = ButtonDefaults.buttonColors(containerColor = DeleteRed),
+                    ) { Text("删除（${selected.size}张）") }
                 }
                 OutlinedButton(onClick = { selected = emptySet() }) { Text("取消勾选") }
             }
@@ -292,10 +420,10 @@ private fun Gallery(
                 initialPage = previewIndex!!.coerceIn(0, filteredImages.lastIndex),
                 pageCount = { filteredImages.size },
             )
-            val uri = filteredImages[pagerState.currentPage]
+            val uri = filteredImages[pagerState.currentPage.coerceIn(0, filteredImages.lastIndex)]
             val context = androidx.compose.ui.platform.LocalContext.current
             Text(
-                "${pagerState.currentPage + 1} / ${filteredImages.size} · 左右滑动切换照片",
+                "${pagerState.currentPage.coerceIn(0, filteredImages.lastIndex) + 1} / ${filteredImages.size} · 左右滑动切换照片",
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
             Box(Modifier.fillMaxWidth().weight(1f)) {
@@ -324,7 +452,15 @@ private fun Gallery(
             }
             Row(Modifier.fillMaxWidth().padding(8.dp)) {
                 Button(onClick = { previewIndex = null }, modifier = Modifier.weight(1f).padding(4.dp)) {
-                    Text("返回照片列表")
+                    Text(if (picking) "返回照片列表" else "返回列表")
+                }
+                if (!picking) {
+                    Button(
+                        onClick = { confirmDelete = listOf(uri) },
+                        enabled = !deleting,
+                        colors = ButtonDefaults.buttonColors(containerColor = DeleteRed),
+                        modifier = Modifier.weight(1f).padding(4.dp),
+                    ) { Text("删除") }
                 }
                 val pickSelected = picking && selected.isNotEmpty()
                 Button(
@@ -384,21 +520,52 @@ private fun UploadPathScopeHeader(
     }
 }
 
+private val DeleteRed = Color(0xFFC62828)
+
+@Composable
+private fun DeleteConfirmDialog(targets: List<Uri>, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val originals = targets.count { matchesFilter(it, GalleryFilter.Original) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除照片") },
+        text = {
+            Text(
+                buildString {
+                    append("确定删除 ${targets.size} 张照片？删除后无法恢复。")
+                    if (originals > 0) append("\n\n其中 $originals 张是无水印原图，删除后对应的带水印照片将不能再“去水印”。")
+                }
+            )
+        },
+        confirmButton = {
+            Button(onClick = onConfirm, colors = ButtonDefaults.buttonColors(containerColor = DeleteRed)) { Text("删除") }
+        },
+        dismissButton = { OutlinedButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
 @Composable
 private fun FilterBar(current: GalleryFilter, onSelect: (GalleryFilter) -> Unit) {
+    ChipRow(items = GalleryFilter.entries, current = current, label = { it.label }, onSelect = onSelect)
+}
+
+@Composable
+private fun <T> ChipRow(items: List<T>, current: T, label: (T) -> String, onSelect: (T) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        GalleryFilter.entries.forEach { item ->
+        items.forEach { item ->
             val pad = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             if (item == current) {
                 Button(onClick = { onSelect(item) }, contentPadding = pad) {
-                    Text(item.label, style = MaterialTheme.typography.bodySmall)
+                    Text(label(item), style = MaterialTheme.typography.bodySmall)
                 }
             } else {
                 OutlinedButton(onClick = { onSelect(item) }, contentPadding = pad) {
-                    Text(item.label, style = MaterialTheme.typography.bodySmall)
+                    Text(label(item), style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

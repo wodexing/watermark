@@ -246,3 +246,16 @@ v14 将新拍原图、水印图及编辑结果改为 files/photos 私有文件�
 - 原因：App 逐张单独 POST，电脑端轮询（约 2.2 秒）取走第一张后，业务表单有时会关闭手机上传会话，第二张随即返回 422“该上传会话已关闭”，表现为偶尔只上传成功 1 张。WMS 自己的手机上传页是把所选文件放进同一个 `files[]` 请求一次提交。
 - `WmsUploadActivity`：改为与 WMS 网页一致，所有选中照片放在同一个 multipart 请求中上传，服务端在一个事务内全部保存，要么全部成功要么全部不上传；进度按总字节显示。会话关闭或二维码过期时提示在电脑端重新获取二维码，不再显示重试按钮；去掉 `openInputStream(...)!!` 强制解包。
 - 无新增依赖。
+
+## 2026-12-16 v24：照片删除（单张、批量、筛选删除）
+
+- 背景：默认保存到 APP 私有目录，系统相册看不到，APP 内此前没有删除入口，照片无法清理。
+- `PhotoStorageRepository`：新增 `deletePhotos`，支持 APP 私有目录、系统相册（MediaStore）和自定义文件夹（SAF）三种位置；系统相册里非本 APP 创建或重装前留下的照片需用户授权，Android 11+ 用 `MediaStore.createDeleteRequest` 一次授权批量删除，Android 10 用 `RecoverableSecurityException` 逐张授权。新增带时间戳的列表接口 `listAllPhotoEntries` / `listWatermarkedPathPhotoEntries`；移除原先未使用的 `delete(uri)`。
+- `PhotoEditMetadataStore`：新增 `forget(uri)`，删除照片时清掉该照片的记录指针。
+- `PhotoGalleryActivity`（非上传选图模式）：
+  - 照片列表新增“全选当前（N张）/取消全选”；勾选后工具栏新增红色“删除（N张）”。
+  - 新增时间筛选：全部时间 / 今天 / 近7天 / 7天前 / 30天前，可与类型筛选（全部/带水印/无水印/已编辑）组合，再“全选当前”即可按条件批量删除。
+  - 大图预览新增“删除”按钮。
+  - 删除前统一弹窗确认，删除后不可恢复；所选包含无水印原图时额外提示删除后对应带水印照片不能再“去水印”。
+  - 删除完成提示删除张数与失败张数并刷新列表。
+- 无新增依赖。

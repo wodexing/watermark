@@ -104,6 +104,10 @@ class PhotoEditMetadataStore(context: Context) {
         return decodeRecord(raw, mappedId)
     }
 
+    fun forget(uri: Uri) {
+        prefs.edit().remove(uriPointerKey(uri)).apply()
+    }
+
     fun saveEditStamp(metadata: CaptureMetadata, config: WatermarkConfig) {
         val json = JSONObject()
             .put("capturedAt", metadata.capturedAt.toString())

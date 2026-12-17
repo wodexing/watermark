@@ -27,6 +27,13 @@ data class SavedPhotoResult(
     val fellBackToPrivate: Boolean = false,
 )
 
+data class DeleteOutcome(
+    val deleted: Int,
+    val failed: Int,
+    val needsConsent: List<Uri>,
+    val consentIntent: android.app.PendingIntent? = null,
+)
+
 data class StorageTarget(
     val mode: StorageMode,
     val customTreeUri: String?,
@@ -194,23 +201,40 @@ class PhotoStorageRepository(private val context: Context) {
         }
     }
 
-    fun delete(uri: Uri) {
-        val privateFile = runCatching { privateStore.fileFor(uri) }.getOrNull()
-        if (privateFile != null) {
-            privateFile.delete()
-            return
+    fun deletePhotos(uris: List<Uri>): DeleteOutcome {
+        var deleted = 0
+        var failed = 0
+        val needsConsent = mutableListOf<Uri>()
+        var consentIntent: android.app.PendingIntent? = null
+        val metadata = PhotoEditMetadataStore(context)
+        uris.distinct().forEach { uri ->
+            val result = runCatching { deleteOne(uri) }
+            val error = result.exceptionOrNull()
+            when {
+                result.getOrDefault(false) -> { deleted++; metadata.forget(uri) }
+                error is SecurityException && uri.authority == MediaStore.AUTHORITY -> {
+                    needsConsent += uri
+                    if (consentIntent == null && error is android.app.RecoverableSecurityException) {
+                        consentIntent = error.userAction.actionIntent
+                    }
+                }
+                else -> failed++
+            }
         }
-        val deletedByDoc = runCatching {
-            if (DocumentsContract.isDocumentUri(context, uri)) {
-                DocumentsContract.deleteDocument(context.contentResolver, uri)
-            } else false
-        }.getOrDefault(false)
-        if (!deletedByDoc) {
-            runCatching { context.contentResolver.delete(uri, null, null) }
-        }
+        return DeleteOutcome(deleted, failed, needsConsent, consentIntent)
     }
 
-    fun listAllPhotos(config: WatermarkConfig): List<Uri> {
+    private fun deleteOne(uri: Uri): Boolean {
+        privateStore.fileFor(uri)?.let { return it.delete() || !it.exists() }
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            return DocumentsContract.deleteDocument(context.contentResolver, uri)
+        }
+        return context.contentResolver.delete(uri, null, null) > 0
+    }
+
+    fun listAllPhotos(config: WatermarkConfig): List<Uri> = listAllPhotoEntries(config).map { it.first }
+
+    fun listAllPhotoEntries(config: WatermarkConfig): List<Pair<Uri, Long>> {
         val entries = mutableListOf<Pair<Uri, Long>>()
         entries += privateStore.listWithTimestamp()
         entries += queryMediaStorePhotos(
@@ -225,10 +249,13 @@ class PhotoStorageRepository(private val context: Context) {
             .filter { it.isNotBlank() }
             .distinct()
             .forEach { treeStr -> entries += queryTreePhotos(Uri.parse(treeStr), excludeOriginals = false) }
-        return deduplicateByTimestamp(entries)
+        return deduplicateEntries(entries)
     }
 
-    fun listWatermarkedPathPhotos(config: WatermarkConfig): List<Uri> {
+    fun listWatermarkedPathPhotos(config: WatermarkConfig): List<Uri> =
+        listWatermarkedPathPhotoEntries(config).map { it.first }
+
+    fun listWatermarkedPathPhotoEntries(config: WatermarkConfig): List<Pair<Uri, Long>> {
         val entries: List<Pair<Uri, Long>> = when (config.watermarkedStorageMode) {
             StorageMode.AppPrivate -> privateStore.listFoldersWithTimestamp(setOf("Watermarked", "Edited"))
             StorageMode.PublicGallery -> {
@@ -246,15 +273,14 @@ class PhotoStorageRepository(private val context: Context) {
                 }
             }
         }
-        return deduplicateByTimestamp(entries)
+        return deduplicateEntries(entries)
     }
 
-    private fun deduplicateByTimestamp(entries: List<Pair<Uri, Long>>): List<Uri> {
+    private fun deduplicateEntries(entries: List<Pair<Uri, Long>>): List<Pair<Uri, Long>> {
         val seen = HashSet<String>(entries.size)
         return entries
             .sortedByDescending { it.second }
-            .map { it.first }
-            .filter { seen.add(it.toString()) }
+            .filter { seen.add(it.first.toString()) }
     }
 
     fun findOriginal(uri: Uri, config: WatermarkConfig, record: PhotoEditRecord? = null): Uri? {
