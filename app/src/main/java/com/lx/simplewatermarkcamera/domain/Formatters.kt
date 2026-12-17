@@ -120,6 +120,18 @@ object PhotoFileNameGenerator {
         .uppercase(Locale.US)
         .replace(Regex("[^A-Z0-9_-]"), "_")
         .trim('_')
+
+    fun editedName(sourceName: String?, fallbackTime: Instant): String {
+        val name = sourceName?.substringAfterLast('/')?.trim().orEmpty()
+        val match = Regex("^(IMG_.+?)\\.(jpe?g)$", RegexOption.IGNORE_CASE).matchEntire(name)
+            ?.takeIf { !it.groupValues[1].contains(Regex("[\\\\/:*?\"<>|]")) }
+            ?: return generate(fallbackTime, "WM")
+        val stem = match.groupValues[1].replace(
+            Regex("_ORIGINAL(?=(\\s*\\(\\d+\\)|_\\d+)?$)", RegexOption.IGNORE_CASE),
+            "_WM",
+        )
+        return "$stem.jpg"
+    }
 }
 
 object StoragePathNormalizer {

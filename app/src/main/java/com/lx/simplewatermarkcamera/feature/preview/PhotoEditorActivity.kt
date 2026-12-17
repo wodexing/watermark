@@ -43,6 +43,7 @@ import com.lx.simplewatermarkcamera.domain.ArrowGeometry
 import com.lx.simplewatermarkcamera.domain.ArrowPoint
 import com.lx.simplewatermarkcamera.domain.CaptureMetadata
 import com.lx.simplewatermarkcamera.domain.LocationSnapshot
+import com.lx.simplewatermarkcamera.domain.PhotoFileNameGenerator
 import com.lx.simplewatermarkcamera.domain.WeatherSnapshot
 import com.lx.simplewatermarkcamera.domain.StoragePathNormalizer
 import com.lx.simplewatermarkcamera.domain.WatermarkConfig
@@ -750,7 +751,7 @@ class PhotoEditorActivity : ComponentActivity() {
                 itemUri
             } else {
                 storageRepo.saveStream(
-                    fileName = "EDIT_${System.currentTimeMillis()}_${index}.jpg",
+                    fileName = PhotoFileNameGenerator.editedName(storageRepo.resolveDisplayName(itemUri), editMetadata.capturedAt),
                     target = settings.editedTarget(),
                     locationForExif = locationForExif,
                     photoId = targetRecordId,
