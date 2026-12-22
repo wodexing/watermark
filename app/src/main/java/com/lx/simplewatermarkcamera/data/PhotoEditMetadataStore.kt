@@ -108,22 +108,6 @@ class PhotoEditMetadataStore(context: Context) {
         prefs.edit().remove(uriPointerKey(uri)).apply()
     }
 
-    fun saveEditStamp(metadata: CaptureMetadata, config: WatermarkConfig) {
-        val json = JSONObject()
-            .put("capturedAt", metadata.capturedAt.toString())
-            .put("location", encodeLocation(metadata.location))
-            .put("weatherObj", encodeWeather(metadata.weather))
-            .put("heading", encodeHeading(metadata.heading))
-            .put("config", encodeConfig(config))
-        prefs.edit().putString(EDIT_STAMP_KEY, json.toString()).apply()
-    }
-
-    fun readEditStamp(capturedAt: Instant): Pair<CaptureMetadata, WatermarkConfig>? {
-        val raw = prefs.getString(EDIT_STAMP_KEY, null) ?: return null
-        val record = decodeRecord(raw, EDIT_STAMP_KEY) ?: return null
-        return record.metadata.copy(capturedAt = capturedAt) to record.config
-    }
-
     private fun recordKey(photoId: String) = "rec_$photoId"
     private fun uriPointerKey(uri: Uri) = "uri_$uri"
     private fun origNamePointerKey(fileName: String) = "orig_$fileName"
@@ -277,10 +261,6 @@ class PhotoEditMetadataStore(context: Context) {
             stampEnabled = true,
         )
     }.getOrNull()
-
-    private companion object {
-        const val EDIT_STAMP_KEY = "edit_stamp"
-    }
 
     private inline fun <reified E : Enum<E>> parseEnum(raw: String?, fallback: E): E =
         runCatching { enumValueOf<E>(raw ?: "") }.getOrDefault(fallback)

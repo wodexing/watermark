@@ -138,9 +138,9 @@ class PhotoEditorActivity : ComponentActivity() {
         photo = decodePhoto(sourceUri, 4096) ?: return false
 
         val now = Instant.now()
-        val editStamp = metadataStore.readEditStamp(capturedAt = now)
-        editConfig = editStamp?.second ?: record?.config ?: currentSettings
-        editMetadata = editStamp?.first
+        val session = EditWatermarkSession.restore(now)
+        editConfig = session?.first ?: record?.config ?: currentSettings
+        editMetadata = session?.second
             ?: record?.metadata?.copy(capturedAt = now)
             ?: CaptureMetadata(capturedAt = now)
         notes.clear()
@@ -303,9 +303,12 @@ class PhotoEditorActivity : ComponentActivity() {
                 loadStampMetadata { location, weather -> done(location, weather) }
             },
             onApply = { newConfig, newMetadata ->
+                val minutes = java.time.temporal.ChronoUnit.MINUTES
+                val timeChanged = newMetadata.capturedAt.truncatedTo(minutes) != editMetadata.capturedAt.truncatedTo(minutes)
+                val fixedTime = if (timeChanged) newMetadata.capturedAt else EditWatermarkSession.fixedTime()
                 editConfig = newConfig
                 editMetadata = newMetadata
-                metadataStore.saveEditStamp(newMetadata, newConfig)
+                EditWatermarkSession.remember(newConfig, newMetadata, fixedTime)
                 stamp = true
                 updateWatermarkButton()
                 editor.invalidate()
@@ -707,7 +710,7 @@ class PhotoEditorActivity : ComponentActivity() {
             setEditingEnabled(editRoot, true)
             saveButton.text = "保存"
             if (failed.isEmpty()) {
-                if (stamp) metadataStore.saveEditStamp(editMetadata, editConfig)
+                if (stamp) EditWatermarkSession.remember(editConfig, editMetadata, EditWatermarkSession.fixedTime())
                 val hint = if (overwriteCurrent) "已更新当前照片，原图已保留" else "已保存 ${sources.size} 张新照片，原图已保留"
                 Toast.makeText(this@PhotoEditorActivity, hint, Toast.LENGTH_LONG).show()
                 setResult(RESULT_OK)
